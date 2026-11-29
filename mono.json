@@ -3,9 +3,9 @@
   "components": {
     "angr": {
       "upstream": "https://github.com/angr/angr",
-      "commit": "041d70ad3e221ddc08fea042a41e379adfd70a29",
-      "committed_at": "2026-11-27T22:40:28-07:00",
-      "subject": "Port some graph util functions to Rust. (#7856)",
+      "commit": "92521aac727a6486e6538bf35971d5273b61b99c",
+      "committed_at": "2026-11-28T18:28:01-07:00",
+      "subject": "Decompiler: Improve cross-function argument type propagation. (#7108)",
       "excluded": [],
       "sibling_sources_repointed_at_workspace": [
         "archinfo",
@@ -123,7 +123,7 @@
       "sibling_sources_repointed_at_workspace": []
     }
   },
-  "imported_at": "2026-11-28T08:51:20+00:00",
+  "imported_at": "2026-11-29T03:36:10+00:00",
   "fixtures": {
     "binaries": {
       "upstream": "https://github.com/angr/binaries",
