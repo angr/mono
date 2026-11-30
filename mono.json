@@ -3,9 +3,9 @@
   "components": {
     "angr": {
       "upstream": "https://github.com/angr/angr",
-      "commit": "041d70ad3e221ddc08fea042a41e379adfd70a29",
-      "committed_at": "2026-11-27T22:40:28-07:00",
-      "subject": "Port some graph util functions to Rust. (#7856)",
+      "commit": "55215e9bd3672b325b5adf987b97881b64ddb605",
+      "committed_at": "2026-11-29T14:45:43-07:00",
+      "subject": "decompiler: Preserve division and remainder signedness (#7854)",
       "excluded": [],
       "sibling_sources_repointed_at_workspace": [
         "archinfo",
@@ -123,13 +123,13 @@
       "sibling_sources_repointed_at_workspace": []
     }
   },
-  "imported_at": "2026-11-28T08:51:20+00:00",
+  "imported_at": "2026-11-30T00:16:00+00:00",
   "fixtures": {
     "binaries": {
       "upstream": "https://github.com/angr/binaries",
-      "commit": "94186ffed5b510481e114195532bbc39bf52952a",
-      "committed_at": "2026-11-23T20:29:41-07:00",
-      "subject": "x86_64: add tailcall_table_dispatch binary. (#280)",
+      "commit": "8a2b306f55f0c63dc28cca8061d322a028d7d185",
+      "committed_at": "2026-11-29T21:59:29Z",
+      "subject": "x86_64: Add the load_across_call binary.",
       "excluded": [],
       "sibling_sources_repointed_at_workspace": []
     }
