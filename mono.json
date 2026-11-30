@@ -3,9 +3,9 @@
   "components": {
     "angr": {
       "upstream": "https://github.com/angr/angr",
-      "commit": "55215e9bd3672b325b5adf987b97881b64ddb605",
-      "committed_at": "2026-11-29T14:45:43-07:00",
-      "subject": "decompiler: Preserve division and remainder signedness (#7854)",
+      "commit": "5a9e5046c713d210c3d0a24723baf65bee77888e",
+      "committed_at": "2026-11-30T03:47:59-07:00",
+      "subject": "Show known prototypes in Function string output (#7817)",
       "excluded": [],
       "sibling_sources_repointed_at_workspace": [
         "archinfo",
@@ -123,13 +123,13 @@
       "sibling_sources_repointed_at_workspace": []
     }
   },
-  "imported_at": "2026-11-30T00:16:00+00:00",
+  "imported_at": "2026-11-30T13:54:04+00:00",
   "fixtures": {
     "binaries": {
       "upstream": "https://github.com/angr/binaries",
-      "commit": "8a2b306f55f0c63dc28cca8061d322a028d7d185",
-      "committed_at": "2026-11-29T21:59:29Z",
-      "subject": "x86_64: Add the load_across_call binary.",
+      "commit": "61f91cd03f47c6dcfd3eb79265616e0d05d5b53e",
+      "committed_at": "2026-11-30T08:31:25Z",
+      "subject": "x86_64: add division_signedness_sites binary.",
       "excluded": [],
       "sibling_sources_repointed_at_workspace": []
     }
