@@ -3,9 +3,9 @@
   "components": {
     "angr": {
       "upstream": "https://github.com/angr/angr",
-      "commit": "ab9f20435886b468a55cccc2332f6029e11246bf",
-      "committed_at": "2026-11-30T17:22:47-07:00",
-      "subject": "EagerEvaluation: do not fold a shift into a floating-point division (#7872)",
+      "commit": "d8acea8808d46e76e6946e22e51d1670edab57ce",
+      "committed_at": "2026-12-01T05:12:01-07:00",
+      "subject": "Unpacking: Add unpackers. (#7825)",
       "excluded": [],
       "sibling_sources_repointed_at_workspace": [
         "archinfo",
@@ -123,13 +123,13 @@
       "sibling_sources_repointed_at_workspace": []
     }
   },
-  "imported_at": "2026-12-01T05:57:20+00:00",
+  "imported_at": "2026-12-01T12:33:17+00:00",
   "fixtures": {
     "binaries": {
       "upstream": "https://github.com/angr/binaries",
-      "commit": "61f91cd03f47c6dcfd3eb79265616e0d05d5b53e",
-      "committed_at": "2026-11-30T08:31:25Z",
-      "subject": "x86_64: add division_signedness_sites binary.",
+      "commit": "0bb9866cfdc10f4ddd85c448f0685be14f886c15",
+      "committed_at": "2026-12-01T09:00:47Z",
+      "subject": "Add a 64-bit copy of import_recovery_wrapped.exe for angr's unpacker tests.",
       "excluded": [],
       "sibling_sources_repointed_at_workspace": []
     }
