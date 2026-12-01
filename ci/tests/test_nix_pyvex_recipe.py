@@ -1,4 +1,4 @@
-"""Exercise the pyvex wheel metadata rewrite on both upstream backend versions."""
+"""Exercise the pyvex wheel metadata rewrite on both upstream backend versions and both version spellings."""
 
 import os
 import subprocess
@@ -32,6 +32,17 @@ build-dir = "scikit_build"
 provider = "scikit_build_core.metadata.regex"
 input = "pyvex/__init__.py"
 """
+# angr/pyvex#611 moved the version source to scikit-build-core's [[tool.dynamic-metadata]].
+OLD_VERSION = """[tool.scikit-build.metadata.version]
+provider = "scikit_build_core.metadata.regex"
+input = "pyvex/__init__.py"
+"""
+NEW_VERSION = """[[tool.dynamic-metadata]]
+provider = "scikit_build_core.metadata.regex"
+field = "version"
+input = "pyvex/__init__.py"
+"""
+DYNAMIC_PROJECT = PROJECT.replace(OLD_VERSION, NEW_VERSION)
 
 
 def helper_python():
@@ -84,9 +95,9 @@ class PyvexRecipeTest(unittest.TestCase):
             return path.read_text(encoding="utf-8")
 
     def test_old_and_new_backend_versions_preserve_remaining_metadata(self):
-        for version in ("0.12.2", "1.0.2"):
-            with self.subTest(version=version):
-                original = PROJECT.replace("1.0.2", version)
+        for version, project in (("0.12.2", PROJECT), ("1.0.2", PROJECT), ("1.0.2", DYNAMIC_PROJECT)):
+            with self.subTest(version=version, dynamic_metadata=project is DYNAMIC_PROJECT):
+                original = project.replace("1.0.2", version)
                 before = tomllib.loads(original)
                 self.assertIn(version, before["build-system"]["requires"][0])
                 rewritten = self.rewrite(original)
@@ -133,6 +144,20 @@ class PyvexRecipeTest(unittest.TestCase):
             source + '\n[tool.setuptools]\ninclude-package-data = false\n',
         ):
             with self.subTest(changed=changed[-100:]):
+                self.rewrite(changed, fails=True)
+
+    def test_changed_dynamic_metadata_is_refused(self):
+        source = DYNAMIC_PROJECT
+        for changed in (
+            source.replace('input = "pyvex/__init__.py"', 'input = "VERSION"'),
+            source.replace('provider = "scikit_build_core.metadata.regex"', 'provider = "other.provider"'),
+            source.replace('field = "version"', 'field = "readme"'),
+            source.replace('field = "version"\n', 'field = "version"\nregex = "(?P<value>.*)"\n'),
+            source + NEW_VERSION.replace('"version"', '"readme"'),
+            source + OLD_VERSION,
+            source.replace(NEW_VERSION, ""),
+        ):
+            with self.subTest(changed=changed[-160:]):
                 self.rewrite(changed, fails=True)
 
 
