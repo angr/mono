@@ -3,9 +3,9 @@
   "components": {
     "angr": {
       "upstream": "https://github.com/angr/angr",
-      "commit": "ab9f20435886b468a55cccc2332f6029e11246bf",
-      "committed_at": "2026-11-30T17:22:47-07:00",
-      "subject": "EagerEvaluation: do not fold a shift into a floating-point division (#7872)",
+      "commit": "bad0e0a2b7d3f2f65c186e20b14ada5e1311df7e",
+      "committed_at": "2026-12-01T14:55:51-07:00",
+      "subject": "Phoenix: Do not absorb the region head into an incomplete switch-case node. (#7878)",
       "excluded": [],
       "sibling_sources_repointed_at_workspace": [
         "archinfo",
@@ -16,9 +16,9 @@
     },
     "angr-management": {
       "upstream": "https://github.com/angr/angr-management",
-      "commit": "84ce5c6951e7f5bf156c9c85314e36c3e81be84d",
-      "committed_at": "2026-11-23T11:25:56-07:00",
-      "subject": "[pre-commit.ci] pre-commit autoupdate (#1763)",
+      "commit": "815cf693060cbd9b631527a454d18e3c605ee9c7",
+      "committed_at": "2026-12-01T18:42:32Z",
+      "subject": "Update version to 10.0.9.dev0 [ci skip]",
       "excluded": [
         "angrmanagement/resources/flirt_signatures",
         "angrmanagement/resources/library_docs"
@@ -52,9 +52,9 @@
     },
     "archinfo": {
       "upstream": "https://github.com/angr/archinfo",
-      "commit": "271abc87603f66d400765547bf7ac4178289f4c1",
-      "committed_at": "2026-11-23T11:26:02-07:00",
-      "subject": "[pre-commit.ci] pre-commit autoupdate (#398)",
+      "commit": "fc1c7929962a750bb707286a26ed8e87c974aedf",
+      "committed_at": "2026-12-01T18:42:34Z",
+      "subject": "Update version to 10.0.9.dev0 [ci skip]",
       "excluded": [],
       "sibling_sources_repointed_at_workspace": []
     },
@@ -68,9 +68,9 @@
     },
     "cle": {
       "upstream": "https://github.com/angr/cle",
-      "commit": "217ff09283e3485c31de40c1190e68ae47756495",
-      "committed_at": "2026-11-25T14:38:00-07:00",
-      "subject": "ELF: use DW_AT_linkage_name as fallback for inlined function names (#894)",
+      "commit": "16a4a8a60b63a0b98e6f3440073ae270a51d776c",
+      "committed_at": "2026-12-01T18:42:37Z",
+      "subject": "Update version to 10.0.9.dev0 [ci skip]",
       "excluded": [],
       "sibling_sources_repointed_at_workspace": [
         "archinfo",
@@ -103,9 +103,9 @@
     },
     "pyvex": {
       "upstream": "https://github.com/angr/pyvex",
-      "commit": "ea918c87a8e9f0b31f089e72f0db71c86d5b445c",
-      "committed_at": "2026-11-30T21:02:03Z",
-      "subject": "Bump vex.",
+      "commit": "dfab30bff96ca5d353cf27739880e34f015e09ab",
+      "committed_at": "2026-12-01T18:42:39Z",
+      "subject": "Update version to 10.0.9.dev0 [ci skip]",
       "excluded": [
         ".gitmodules"
       ],
@@ -123,13 +123,13 @@
       "sibling_sources_repointed_at_workspace": []
     }
   },
-  "imported_at": "2026-12-01T05:57:20+00:00",
+  "imported_at": "2026-12-01T22:24:19+00:00",
   "fixtures": {
     "binaries": {
       "upstream": "https://github.com/angr/binaries",
-      "commit": "61f91cd03f47c6dcfd3eb79265616e0d05d5b53e",
-      "committed_at": "2026-11-30T08:31:25Z",
-      "subject": "x86_64: add division_signedness_sites binary.",
+      "commit": "982716d4f105b700ebe51d7a13e72e0345476918",
+      "committed_at": "2026-12-01T18:42:36Z",
+      "subject": "Update version to 10.0.9.dev0 [ci skip]",
       "excluded": [],
       "sibling_sources_repointed_at_workspace": []
     }
