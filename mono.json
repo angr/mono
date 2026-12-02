@@ -3,9 +3,9 @@
   "components": {
     "angr": {
       "upstream": "https://github.com/angr/angr",
-      "commit": "bad0e0a2b7d3f2f65c186e20b14ada5e1311df7e",
-      "committed_at": "2026-12-01T14:55:51-07:00",
-      "subject": "Phoenix: Do not absorb the region head into an incomplete switch-case node. (#7878)",
+      "commit": "0688483fbcf488357023e6323671ab4b04f037de",
+      "committed_at": "2026-12-02T14:26:06-07:00",
+      "subject": "Type VEX jump kinds and LoadG conversions in the AIL converter (#7869)",
       "excluded": [],
       "sibling_sources_repointed_at_workspace": [
         "archinfo",
@@ -103,15 +103,15 @@
     },
     "pyvex": {
       "upstream": "https://github.com/angr/pyvex",
-      "commit": "dfab30bff96ca5d353cf27739880e34f015e09ab",
-      "committed_at": "2026-12-01T18:42:39Z",
-      "subject": "Update version to 10.0.9.dev0 [ci skip]",
+      "commit": "962f89b9dbb0044f81d14c75fe76338f183d8537",
+      "committed_at": "2026-12-02T22:20:20Z",
+      "subject": "Add tests for rep pushf.",
       "excluded": [
         ".gitmodules"
       ],
       "sibling_sources_repointed_at_workspace": [],
       "vendored_submodules": {
-        "vex": "983cd5df0d08485571aeca0dbdfc1dae44f920c0"
+        "vex": "a71314d779a15af1bd0d33da86e45a9cd841e8af"
       }
     },
     "tracer": {
@@ -123,7 +123,7 @@
       "sibling_sources_repointed_at_workspace": []
     }
   },
-  "imported_at": "2026-12-01T22:24:19+00:00",
+  "imported_at": "2026-12-02T22:24:26+00:00",
   "fixtures": {
     "binaries": {
       "upstream": "https://github.com/angr/binaries",

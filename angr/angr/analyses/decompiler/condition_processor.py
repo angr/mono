@@ -90,6 +90,7 @@ def _dummy_bools(condition, condition_mapping, name_suffix=""):
 
 
 _BITWISE_OPS = frozenset({"And", "Or", "Xor"})
+_FP_ARITHMETIC_OPS = frozenset({"Add", "Sub", "Mul", "Div"})
 _FP_FLAGGED_OPS = frozenset({"CmpEQ", "CmpNE", "CmpLT", "CmpLE", "CmpGT", "CmpGE", "Add", "Sub", "Mul", "Div"})
 _CLARIPY_CMP_OPS = frozenset(
     {"__eq__", "__ne__", "__lt__", "__le__", "__gt__", "__ge__", "SLT", "SLE", "SGT", "SGE", "ULT", "ULE", "UGT", "UGE"}
@@ -106,6 +107,9 @@ def _cmp_with_unified_size(op: Callable) -> Callable:
     def _cmp(expr, conv: Callable, m, ins_addr: int, *args):  # pylint:disable=unused-argument
         if expr.floating_point and expr.operands[0].likes(expr.operands[1]):
             # x != x is the NaN test; claripy would fold it to a constant
+            return _dummy_bools(expr, m)
+        if expr.floating_point and expr.operands[0].bits != expr.operands[1].bits:
+            # an x87 long double compared with a double: these are different float formats, not integers to resize
             return _dummy_bools(expr, m)
         operands = []
         for operand in expr.operands:
@@ -1001,6 +1005,8 @@ class ConditionProcessor:
                     r = ailment.Expr.BinaryOp(
                         r.idx, r.op, r.operands, r.signed, bits=r.bits, floating_point=True, **r.tags
                     )
+                elif isinstance(r, ailment.Expr.UnaryOp) and r.op == "Neg" and not r.floating_point:
+                    r = ailment.Expr.UnaryOp(r.idx, r.op, r.operand, bits=r.bits, floating_point=True, **r.tags)
                 return r
             return _mapping[cond.op](cond, cond_tags)
         raise NotImplementedError(
@@ -1139,6 +1145,12 @@ class ConditionProcessor:
             self._condition_mapping[var.args[0]] = condition
             return var
         lambda_expr = _ail2claripy_op_mapping.get(condition.verbose_op)
+        if (
+            isinstance(condition, ailment.Expr.BinaryOp)
+            and condition.floating_point
+            and condition.op in _FP_ARITHMETIC_OPS
+        ):
+            lambda_expr = _ail2claripy_op_mapping["_DUMMY_"]
         if lambda_expr is None:
             # fall back to op
             lambda_expr = _ail2claripy_op_mapping.get(condition.op)
