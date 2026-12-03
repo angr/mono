@@ -30,6 +30,7 @@ let
       versions = [
         "3.0.0"
         "3.11.0"
+        "3.12.0"
       ];
     };
   reject = value: !(builtins.tryEval value).success;
@@ -116,8 +117,15 @@ assert selectPython { build-system.requires = [ "PyCParser == 3.11" ]; } == "3.1
 assert reject (selectPython {
   project.dependencies = [ "pycparser<3.0" ];
 });
+assert selectPython { project.dependencies = [ "pycparser~=3.12.0" ]; } == "3.12.0";
+assert selectPython { project.dependencies = [ "pycparser~=3.12" ]; } == "3.12.0";
+assert selectPython { project.dependencies = [ "pycparser>=3.12" ]; } == "3.12.0";
+assert selectPython { build-system.requires = [ "PyCParser == 3.12" ]; } == "3.12.0";
 assert reject (selectPython {
-  project.dependencies = [ "pycparser~=3.12" ];
+  project.dependencies = [ "pycparser~=3.13" ];
+});
+assert reject (selectPython {
+  project.dependencies = [ "pycparser~=3.13.0" ];
 });
 assert reject (selectPython {
   project.dependencies = [ "pycparser!=3.12" ];

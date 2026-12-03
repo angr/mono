@@ -1,8 +1,9 @@
 # pycparser selected from the requirement in the angr source tree.
 #
-# pycparser 3.12 breaks angr's parser, while historical angr snapshots declare
-# the broader ~=3.0 range. Keep their previous package while newer source
-# collections select 3.11.
+# Each angr snapshot pins its own pycparser: historical ones declare the broad
+# ~=3.0 range and keep the previous package, snapshots before angr#7883 pin
+# ~=3.11.0 because pycparser 3.12 broke angr's parser, and angr#7883 moved to
+# ~=3.12.0 once angr's parser handled 3.12.
 {
   lib,
   pythonPackages,
@@ -22,6 +23,27 @@ let
         pname = "pycparser";
         version = "3.11";
         hash = "sha256-2HXwnDUH0A4aug7sxtytwTUvMP/wnca/8vHCk16Xwrw=";
+      };
+
+      build-system = [ pythonPackages.setuptools ];
+      doCheck = false;
+      pythonImportsCheck = [ "pycparser" ];
+
+      meta = {
+        description = "C parser in Python";
+        homepage = "https://github.com/eliben/pycparser";
+        license = lib.licenses.bsd3;
+      };
+    };
+    "3.12.0" = pythonPackages.buildPythonPackage {
+      pname = "pycparser";
+      version = "3.12";
+      pyproject = true;
+
+      src = pythonPackages.fetchPypi {
+        pname = "pycparser";
+        version = "3.12";
+        hash = "sha256-8DOHh36rgs4Bu9/QunJS7lWpCxxwjVEp4s6RVHXPHbY=";
       };
 
       build-system = [ pythonPackages.setuptools ];
