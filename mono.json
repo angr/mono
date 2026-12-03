@@ -3,9 +3,9 @@
   "components": {
     "angr": {
       "upstream": "https://github.com/angr/angr",
-      "commit": "0688483fbcf488357023e6323671ab4b04f037de",
-      "committed_at": "2026-12-02T14:26:06-07:00",
-      "subject": "Type VEX jump kinds and LoadG conversions in the AIL converter (#7869)",
+      "commit": "ab85a2cc6c7c7dc5229f6cfebce05e591d00dbb9",
+      "committed_at": "2026-12-03T11:50:29-07:00",
+      "subject": "Use expect instead of allow for rust lint suppresions (#7898)",
       "excluded": [],
       "sibling_sources_repointed_at_workspace": [
         "archinfo",
@@ -123,7 +123,7 @@
       "sibling_sources_repointed_at_workspace": []
     }
   },
-  "imported_at": "2026-12-02T22:24:26+00:00",
+  "imported_at": "2026-12-03T22:25:24+00:00",
   "fixtures": {
     "binaries": {
       "upstream": "https://github.com/angr/binaries",
