@@ -3,9 +3,9 @@
   "components": {
     "angr": {
       "upstream": "https://github.com/angr/angr",
-      "commit": "7701f940d5226c8d1e34e70abf6585492c1d8c4c",
-      "committed_at": "2026-12-04T14:24:15-07:00",
-      "subject": "CFGBase: resolve pending indirect jumps in address order (#7908)",
+      "commit": "fc86637ec3ff0f1fbe9150fdeb8f36447ec945e7",
+      "committed_at": "2026-12-05T12:00:18-07:00",
+      "subject": "AIL: restrict Expression.op to UnaryOp/BinaryOp and remove verbose_op (#7915)",
       "excluded": [],
       "sibling_sources_repointed_at_workspace": [
         "archinfo",
@@ -123,13 +123,13 @@
       "sibling_sources_repointed_at_workspace": []
     }
   },
-  "imported_at": "2026-12-05T01:05:42+00:00",
+  "imported_at": "2026-12-06T01:05:43+00:00",
   "fixtures": {
     "binaries": {
       "upstream": "https://github.com/angr/binaries",
-      "commit": "982716d4f105b700ebe51d7a13e72e0345476918",
-      "committed_at": "2026-12-01T18:42:36Z",
-      "subject": "Update version to 10.0.9.dev0 [ci skip]",
+      "commit": "f31965544373c0ed4e8a7d12223fceeb1bd14c2e",
+      "committed_at": "2026-12-04T23:01:15-07:00",
+      "subject": "x86_64: add computed-goto label table binaries. (#281)",
       "excluded": [],
       "sibling_sources_repointed_at_workspace": []
     }
