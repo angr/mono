@@ -747,7 +747,9 @@ class TestDecompiler(unittest.TestCase):
         dec = p.analyses[Decompiler].prep(fail_fast=True)(0x403D10, cfg=cfg.model, options=decompiler_options)
         assert dec.codegen is not None and dec.codegen.text is not None
         print_decompilation_result(dec)
-        m = re.search(r"\bv\d+ = (a4->field_8);\s+a4->field_8 = v\d+ \+ 1;", dec.codegen.text)
+        m = re.search(
+            r"\bv\d+ = (?:\([^()]+\))?(a4->field_8);\s+a4->field_8 = (?:\([^()]+\)\()?v\d+ \+ 1\)?;", dec.codegen.text
+        )
         assert m is not None, dec.codegen.text
 
     def _setup_decompiling_true_a_x86_64_0(self):
@@ -1056,6 +1058,29 @@ class TestDecompiler(unittest.TestCase):
                 dec.codegen.text,
                 re.DOTALL,
             )
+
+    def _setup_decompiling_switch_break_reaches_the_voted_switch_end(self):
+        bin_path = os.path.join(test_location, "x86_64", "decompiler", "switch_break_tail")
+        p = angr.Project(bin_path, auto_load_libs=False)
+        cfg = p.analyses[CFGFast].prep()(data_references=True, normalize=True)
+        func = cfg.functions["dispatch"]
+        return p, cfg, func
+
+    @structuring_algo("sailr")
+    def test_decompiling_switch_break_reaches_the_voted_switch_end(
+        self, decompiler_options_dict: DecompilerOptionsDict
+    ):
+        # dispatch(): case 3 leaves the switch for "return fallback(p)", which the p->ready guard also reaches. once
+        # that exit is a goto, the switch has no successor and its end is voted; the break it becomes must be
+        # followed by the fallback call, not fall off the end of the function
+        p, cfg, func = self._setup_decompiling_switch_break_reaches_the_voted_switch_end()
+        snapshot = KnowledgeBaseSnapshot(p.kb, included_plugins=SNAPSHOT_PLUGINS)
+        for decompiler_options in decompiler_options_dict.values():
+            snapshot.restore()
+            dec = p.analyses[Decompiler].prep(fail_fast=True)(func, cfg=cfg.model, options=decompiler_options)
+            assert dec.codegen is not None and dec.codegen.text is not None
+            print_decompilation_result(dec)
+            assert re.search(r"\bbreak;.*\n\s*return fallback\([^;]*\);\s*\}\s*$", dec.codegen.text, re.DOTALL)
 
     def _setup_decompiling_no_arguments_in_variable_list(self):
         bin_path = os.path.join(test_location, "x86_64", "test_arrays")
@@ -1737,8 +1762,9 @@ class TestDecompiler(unittest.TestCase):
             assert "break" not in replaced
 
             # ensure if-else removal does not incorrectly remove else nodes
-            assert "emaillist=strdup(" in code_without_spaces or re.search(
-                r"(\w+)=strdup[^\;]+;emaillist=\1", code_without_spaces
+            # emaillist is recovered as an integer, so the pointer strdup returns is stored with a cast
+            assert re.search(r"emaillist=(\([^()]*\))?strdup\(", code_without_spaces) or re.search(
+                r"(\w+)=(\([^()]*\))?strdup[^\;]+;emaillist=(\([^()]*\))?\1", code_without_spaces
             )
 
     def _setup_decompiling_morton_my_message_callback(self):
@@ -6087,6 +6113,51 @@ class TestDecompiler(unittest.TestCase):
         assert isinstance(arg2_type, SimTypeLongLong), f"Unexpected arg2 type: {arg2_type}"
         assert arg2_type.signed is False
 
+    def test_decompiling_msvcr120_csqrtf_converted_double_stays_double(self, decompiler_options=None):
+        # ldexp() returns a double in xmm0, `cvtsd2ss xmm0, xmm0` overwrites its low 4 bytes, and `addss xmm0, xmm6`
+        # then reads the whole register. The double's def survives in xmm0's bytes 4..7 only as the base of the
+        # conversion's Insert, so it must not be widened along with the read: it stays a double
+        bin_path = os.path.join(test_location, "x86_64", "windows", "msvcr120.dll")
+        proj, _ = load_project_with_scoped_cfg(bin_path, 0x18008ADE4)
+        f = proj.kb.functions[0x18008ADE4]
+        d = proj.analyses[Decompiler].prep(fail_fast=True)(f, options=decompiler_options)
+        assert d.codegen is not None and d.codegen.text is not None
+        print_decompilation_result(d)
+        text = d.codegen.text
+        m = re.search(r"\b(v\d+) = ldexp\(", text)
+        assert m is not None, "the result of ldexp() is not assigned to a variable as is"
+        assert re.search(rf"\bdouble {m.group(1)};", text), f"{m.group(1)} is not declared as a double"
+        assert "__longlong_as_double" not in text
+
+    def test_decompiling_float_reloaded_around_a_loop_stays_float(self, decompiler_options=None):
+        # sub_742eca squares its float argument with mulss, stores it back to the argument's stack slot and passes it
+        # to sub_742f3a in a loop, reloading it with movss after each call. VEX lifts that movss as the value, a 4-byte
+        # zero and an 8-byte zero written into xmm0, and the loop header merges them with the mulss result. Merging
+        # them into one 16-byte variable leaves an Insert chain the narrower cannot undo, so the float is printed as an
+        # integer
+        bin_path = os.path.join(
+            test_location, "i386", "windows", "a71a3c3b922705cb5e2d8aa9c74f5c73c47fb27f10b1327eb2bb054d99a14397"
+        )
+        proj, cfg = load_project_with_scoped_cfg(bin_path, 0x742ECA, call_tree_depth=1)
+        f = proj.kb.functions[0x742ECA]
+        d = proj.analyses[Decompiler].prep(fail_fast=True)(f, cfg=cfg.model, options=decompiler_options)
+        assert d.codegen is not None and d.codegen.text is not None
+        print_decompilation_result(d)
+        text = d.codegen.text
+        assert "__float_as_int(" not in text
+        assert "_INSERT(" not in text
+
+    def test_decompiling_abnormal_switch_case_case2_extra_head_into_loop(self, decompiler_options=None):
+        bin_path = os.path.join(test_location, "x86_64", "decompiler", "fmt_rust")
+        proj, cfg = load_project_with_scoped_cfg(bin_path, 0x4A8800, expand_call_tree=False, run_ccc=False)
+        f = proj.kb.functions[0x4A8800]  # miniz_oxide::inflate::core::transfer
+        d = proj.analyses[Decompiler].prep(fail_fast=True)(f, cfg=cfg.model, options=decompiler_options)
+        assert d.codegen is not None and d.codegen.text is not None
+        print_decompilation_result(d)
+        # 0x4a8a81 is an extra head of the switch at 0x4a88ee, and its other successor is the 4-byte copy loop at
+        # 0x4a8a8b, which nothing else reaches. the loop must keep that edge rather than be reached by a goto
+        assert "LABEL_4a8a8b" not in d.codegen.text
+
     def test_decompiling_abnormal_switch_case_within_a_loop_with_redundant_jump(self, decompiler_options=None):
         bin_path = os.path.join(
             test_location, "x86_64", "windows", "0a9bd4898d4c966cda1102952a74b3b829581c5b6bbeb4c4e6a09cefde8c0d26"
@@ -6106,6 +6177,63 @@ class TestDecompiler(unittest.TestCase):
         for i in range(10):
             assert f"case {i}:" in d.codegen.text
         assert "default:" in d.codegen.text
+
+    def test_decompiling_lowered_switch_keeps_a_selector_only_the_switch_reads(self, decompiler_options=None):
+        # `ldrb w0, [x3, #4]; and w0, w0, #0xf` and then `cmp w0, #6` and `cmp w0, #0xa`: a switch on
+        # ELF64_ST_TYPE(sym->st_info). LoweredSwitchSimplifier turns the comparisons into a switch head, which is then
+        # the selector's only reader. ReturnDuplicatorLow changes the graph and simplifies it afterwards, and the
+        # selector's definition must survive that
+        bin_path = os.path.join(test_location, "aarch64", "ld-linux-aarch64.so.1")
+        proj = angr.Project(bin_path, auto_load_libs=False)
+        cfg = proj.analyses.CFGFast(normalize=True, data_references=True)
+        f = proj.kb.functions[0x408B40]
+        d = proj.analyses[Decompiler].prep(fail_fast=True)(f, cfg=cfg.model, options=decompiler_options)
+        assert d.codegen is not None and d.codegen.text is not None
+        print_decompilation_result(d)
+        text = d.codegen.text
+        m = re.search(r"switch \((.+)\)$", text, re.MULTILINE)
+        assert m is not None, "the comparisons against 6 and 10 are not a switch"
+        assert "case 6:" in text and "case 10:" in text
+        selector = m.group(1)
+        if re.fullmatch(r"v\d+", selector):
+            assert re.search(rf"^\s*{selector} = .* & 15;$", text, re.MULTILINE), f"{selector} is never assigned"
+        else:
+            assert selector.endswith(" & 15"), selector
+
+    def test_decompiling_merged_xmm_double_compared_as_a_double(self, decompiler_options=None):
+        # sub_72fbf6 keeps two doubles at [ebp-0x20] and [ebp-0x38]. On the paths into 0x72fdb7 it reloads one of them
+        # into xmm2 (movsd at 0x72fd7b, 0x72fda9 and 0x72fdb2), and `ucomisd xmm2, [1.0]` tests the merged value.
+        # xmm2 is a 16-byte variable typed as an integer, so its low 8 bytes are read as *(unsigned long long *)&v. An
+        # FP compare must read those bytes as a double rather than convert the integer to double.
+        bin_path = os.path.join(
+            test_location, "i386", "windows", "a71a3c3b922705cb5e2d8aa9c74f5c73c47fb27f10b1327eb2bb054d99a14397"
+        )
+        proj, cfg = load_project_with_scoped_cfg(bin_path, 0x72FBF6, call_tree_depth=1)
+        f = proj.kb.functions[0x72FBF6]
+        d = proj.analyses[Decompiler].prep(fail_fast=True)(f, cfg=cfg.model, options=decompiler_options)
+        assert d.codegen is not None and d.codegen.text is not None
+        print_decompilation_result(d)
+        text = d.codegen.text
+        cmp_op = r"(?:[=!<>]=|<|>)"
+        tests = re.findall(rf"(\*\([^()]*\)&)?\b(v\d+) {cmp_op} 1\.0\b", text)
+        assert tests, "nothing is compared with 1.0"
+        for view, v in tests:
+            is_double = view == "*(double *)&" or (not view and re.search(rf"\bdouble {v};", text))
+            assert is_double, f"{view}{v} is compared with 1.0 but is not a double"
+        # the 1.0 tests after the join at 0x72fdb7 read the value merged from both slots (angr's [bp-0x24] and
+        # [bp-0x3c]), not the one at [ebp-0x38] alone
+        slots = []
+        for off in ("0x24", "0x3c"):
+            slot = re.search(rf"\b(v\d+);  // \[bp-{off}\]", text)
+            assert slot is not None, f"no variable is declared at [bp-{off}]"
+            slots.append(slot.group(1))
+        assert any(
+            all(re.search(rf"^\s*{v} = .*\b{slot};$", text, re.MULTILINE) for slot in slots) for _, v in tests
+        ), f"no variable compared with 1.0 is assigned from both {slots[0]} and {slots[1]}"
+        # ucomisd/comisd xmm2, xmm4 at 0x72fc77 and 0x72fc9c compare the low doubles too
+        int_view = r"\*\(unsigned long long \*\)&v\d+"
+        m = re.search(rf"{int_view} {cmp_op} | {cmp_op} {int_view}|(isnan|isunordered)\({int_view}", text)
+        assert m is None, f"an FP compare reads an integer: {m.group(0)}"
 
     def test_decompiling_ite_function_arguments_missing_assignments(self, decompiler_options=None):
         # https://github.com/angr/angr/issues/5077
@@ -6808,7 +6936,7 @@ class TestDecompiler(unittest.TestCase):
         # rep stosq are transformed into for-loops. check the existence of them
         lines = [line.strip() for line in dec.codegen.text.split("\n")]
         # first loop
-        assert _check_rep_stosq(lines, 48, r"= &\w+\->Anonymous")
+        assert _check_rep_stosq(lines, 48, r"= (?:\((?:struct )?\w+ \*\))?&\w+\->Anonymous")
         # second loop
         assert _check_rep_stosq(lines, 32, r"\+= 8") ^ _check_rep_stosq(lines, 32, r"\+= 1")
 
@@ -6917,6 +7045,24 @@ class TestDecompiler(unittest.TestCase):
         # ensure decompling this function should not take over 30 seconds - it was taking at least two minutes before
         # recent optimizations
 
+    def test_decompiling_armel_go_boundserror(self, decompiler_options=None):
+        # An ARM32 register-offset store (strb rX, [rB, rI]) lets the traversal pair a stack base with a
+        # .rodata address in the index register, producing an ~800 KB stack variable that swallowed the
+        # frame of runtime.boundsError.Error.
+        bin_path = os.path.join(test_location, "armel", "decompiler", "errorpaths_go")
+        proj, cfg = load_project_with_scoped_cfg(bin_path, 0x2744C)
+
+        start = time.time()
+        dec = proj.analyses[Decompiler].prep(fail_fast=True)(
+            cfg.functions[0x2744C], cfg=cfg.model, options=decompiler_options
+        )
+        elapsed = time.time() - start
+        assert dec.codegen is not None and dec.codegen.text is not None
+        print_decompilation_result(dec)
+
+        assert "|Stack bp-" not in dec.codegen.text, "an unresolved stack variable leaked into the output"
+        assert elapsed <= 120, f"Decompiling runtime.boundsError.Error took {elapsed} seconds"
+
     def test_fastfail_intrinsic(self, decompiler_options=None):
         bin_path = os.path.join(test_location, "x86_64", "windows", "fastfail.exe")
         proj = angr.Project(bin_path, auto_load_libs=False)
@@ -6961,7 +7107,8 @@ class TestDecompiler(unittest.TestCase):
         assert f"{wndclass_var}.hIcon = LoadIconA(" in dec.codegen.text
         assert f"{wndclass_var}.hCursor = LoadCursorA(" in dec.codegen.text
         assert f"{wndclass_var}.hbrBackground = GetStockObject(BLACK_BRUSH);" in dec.codegen.text
-        assert f"{wndclass_var}.lpszMenuName = 109;" in dec.codegen.text
+        # lpszMenuName is a pointer, so the resource id is stored with a cast
+        assert re.search(rf"{wndclass_var}\.lpszMenuName = \(\w+ \*\)109;", dec.codegen.text)
         assert f'{wndclass_var}.lpszClassName = "BOLHAS";' in dec.codegen.text
         assert f"{wndclass_var}.hIconSm = 0;" in dec.codegen.text
         assert f"if (!RegisterClassExA(&{wndclass_var}))" in dec.codegen.text
@@ -7091,6 +7238,36 @@ class TestDecompiler(unittest.TestCase):
             }""")
 
         assert text == expected
+
+    def test_syscall_wrapper_return_without_argument_calling_convention(self, decompiler_options=None):
+        bin_path = os.path.join(test_location, "i386", "arbitrary_transmit")
+        proj = angr.Project(bin_path, auto_load_libs=False)
+        cfg = proj.analyses.CFGFast(normalize=True, data_references=True)
+        proj.analyses.CompleteCallingConventions(recover_variables=True, cfg=cfg.model)
+
+        func = proj.kb.functions["receive"]
+        facts = proj.analyses.FunctionFactCollector(func)
+        func.calling_convention = None
+        func.prototype = None
+        assert func.calling_convention is None
+        assert func.prototype is None
+        assert facts.retval_size == 4
+        assert facts.retval_incidental is True
+
+        def no_cc(self):
+            self.cc = None
+            self.prototype = None
+
+        with mock.patch.object(CallingConventionAnalysis, "_analyze", no_cc):
+            dec = proj.analyses.Decompiler(func, cfg=cfg.model, options=decompiler_options)
+        assert dec.codegen is not None and dec.codegen.text is not None
+        assert not dec.errors
+        print_decompilation_result(dec)
+
+        text = normalize_whitespace(dec.codegen.text)
+        assert re.search(r"return ::cle##kernel::receive\([^;]+\);", text) is not None
+        assert re.search(r"::cle##kernel::receive\([^;]+\); return;", text) is None
+        assert func.calling_convention is None
 
     def test_flipbooleancmp_fallthru_with_side_effects(self, decompiler_options=None):
         bin_path = os.path.join(test_location, "x86_64", "decompiler", "adds_then_call.o")

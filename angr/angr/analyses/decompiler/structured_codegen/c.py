@@ -263,6 +263,36 @@ def qualifies_for_implicit_cast(ty1, ty2):
     return False
 
 
+def assignment_needs_cast(cast: CTypeCast, dst_ty: SimType) -> bool:
+    """
+    Whether C needs the cast when its operand is assigned, passed or returned as a value of type dst_ty (C11 6.5.16.1).
+    Without a cast, C converts only between two integers, from a null pointer constant to a pointer, or between two
+    pointers when either points to void or both point to the same type. Pointers to integers that differ only in
+    signedness count as pointing to the same type, because GCC and Clang accept that conversion with only a
+    -Wpointer-sign warning. A pointer to an array is printed as the array itself, which converts as a pointer to its
+    element, so it is compared through the element type. A cast to a pointer to an array is printed as a cast to the
+    array, which C rejects, so it is never kept.
+    """
+    src_ty, cast_ty = cast.src_type, cast.dst_type
+    if isinstance(cast_ty, SimTypePointer) and isinstance(unpack_typeref(cast_ty.pts_to), SimTypeArray):
+        return False
+    if isinstance(dst_ty, SimTypePointer) and isinstance(cast.expr, CConstant) and cast.expr.value == 0:
+        return False
+    if not isinstance(src_ty, SimTypePointer) or not isinstance(dst_ty, SimTypePointer):
+        return isinstance(src_ty, SimTypePointer) or isinstance(dst_ty, SimTypePointer)
+    src_pointee, dst_pointee = (unpack_typeref(ty.pts_to) for ty in (src_ty, dst_ty))
+    src_pointee, dst_pointee = (
+        unpack_typeref(ty.elem_type) if isinstance(ty, SimTypeArray) else ty for ty in (src_pointee, dst_pointee)
+    )
+    if isinstance(src_pointee, (SimTypeChar, SimTypeInt)) and type(src_pointee) is type(dst_pointee):
+        return False
+    return not (
+        isinstance(src_pointee, SimTypeBottom)
+        or isinstance(dst_pointee, SimTypeBottom)
+        or type_equals(src_pointee, dst_pointee)
+    )
+
+
 def c_return_type(returnty: SimType) -> SimType:
     """
     Convert a return type to a C-compatible type.
@@ -896,6 +926,28 @@ class CFunction(CConstruct, FunctionNode):  # pylint:disable=abstract-method
 
         return unified_to_var_and_types
 
+    def local_variable_types(self, variable: SimVariable) -> list[SimType]:
+        """The types of a local variable in the order its declaration lists them; it is declared with the first."""
+        # sort by the following:
+        #   * if it's a a non-basic type
+        #   * the number of occurrences
+        #   * the repr of the type itself
+        # TODO: The type selection should actually happen during variable unification
+        count = Counter(var_type for _, var_type in self.unified_local_vars[variable])
+        return sorted(count, key=lambda x: (isinstance(x, (SimTypeChar, SimTypeInt, SimTypeFloat)), count[x], repr(x)))
+
+    def declared_type(self, cvar: CVariable) -> SimType | None:
+        """The declared type of the parameter or local variable that cvar accesses, or None for any other variable."""
+        for arg_type, arg in zip(self.functy.args or (), self.arg_list):
+            if isinstance(arg, CVariable) and (arg.unified_variable or arg.variable) in (
+                cvar.variable,
+                cvar.unified_variable,
+            ):
+                return arg_type
+        unified = self.variable_manager.unified_variable(cvar.variable)
+        variable = unified if unified is not None else cvar.variable
+        return self.local_variable_types(variable)[0] if variable in self.unified_local_vars else None
+
     def variable_list_repr_chunks(self, indent=0):
         indent_str = self.indent_str(indent)
 
@@ -913,18 +965,7 @@ class CFunction(CConstruct, FunctionNode):  # pylint:disable=abstract-method
                 continue
 
             name = variable_display_name(variable)
-
-            # sort by the following:
-            #   * if it's a a non-basic type
-            #   * the number of occurrences
-            #   * the repr of the type itself
-            # TODO: The type selection should actually happen during variable unification
-            vartypes = [x[1] for x in cvar_and_vartypes]
-            count = Counter(vartypes)
-            vartypes = sorted(
-                count.copy(),
-                key=lambda x, ct=count: (isinstance(x, (SimTypeChar, SimTypeInt, SimTypeFloat)), ct[x], repr(x)),
-            )
+            vartypes = self.local_variable_types(variable)
 
             vla_dim = self.codegen._array_length_cexprs.get(variable)
 
@@ -1286,15 +1327,37 @@ class CStatements(CStatement):
         self.addr = addr if addr is not None else first_stmt_addr(statements)
 
     def c_repr_chunks(self, indent=0, asexpr=False):
+        return self._c_repr_chunks(indent=indent, asexpr=asexpr, terminate_trailing_label=True)
+
+    def _c_repr_chunks(self, indent=0, asexpr=False, *, terminate_trailing_label):
         indent_str = self.indent_str(indent)
         if self.codegen.display_block_addrs:
             yield indent_str, None
             yield f"/* Block {hex(self.addr) if self.addr is not None else 'unknown'} */", None
             yield "\n", None
         for stmt in self.statements:
-            yield from stmt.c_repr_chunks(indent=indent, asexpr=asexpr)
+            if isinstance(stmt, CStatements):
+                # CStatements may be a transparent sequence nested inside another sequence. A label at the end of
+                # the inner sequence still labels the next statement in the outer sequence.
+                yield from stmt._c_repr_chunks(indent=indent, asexpr=asexpr, terminate_trailing_label=False)
+            else:
+                yield from stmt.c_repr_chunks(indent=indent, asexpr=asexpr)
             if asexpr:
                 yield ", ", None
+        if not asexpr and terminate_trailing_label and isinstance(self._last_nonempty_statement(), CLabel):
+            # A C label prefixes a statement; it is not a complete statement itself. Finish it only at the boundary
+            # of the enclosing sequence, after looking through transparent nested sequences.
+            yield indent_str, None
+            yield ";\n", None
+
+    def _last_nonempty_statement(self) -> CStatement | None:
+        for stmt in reversed(self.statements):
+            if isinstance(stmt, CStatements):
+                stmt = stmt._last_nonempty_statement()
+                if stmt is None:
+                    continue
+            return stmt
+        return None
 
 
 class CAILBlock(CStatement):
@@ -4234,13 +4297,15 @@ class CStructuredCodeGenerator(BaseStructuredCodeGenerator, Analysis, Serializab
         fp_cls = _FP_TYPES_BY_BITS.get(operand.bits)
         return fp_cls().with_arch(self.project.arch) if fp_cls is not None else None
 
-    def _fp_view_of_int_lvalue(self, cexpr: CExpression, bits: int) -> CExpression:
+    def _fp_view_of_int_lvalue(self, cexpr: CExpression, bits: int, scalar: bool = True) -> CExpression:
         """
         An FP operation reads or writes its operand as a floating-point value. When variable typing left that operand
         an integer variable, view its bits as the FP type of the same width (see CReinterpret) instead of letting C
-        convert the integer value.
+        convert the integer value. An integer-typed memory read is viewed through a pointer to that FP type instead,
+        and only when ``scalar`` is set: a vector operand of the same width holds several narrower lanes.
         """
-        if not isinstance(cexpr, (CVariable, CIndexedVariable, CVariableField)):
+        is_deref = scalar and isinstance(cexpr, CUnaryOp) and cexpr.op == "Dereference"
+        if not is_deref and not isinstance(cexpr, (CVariable, CIndexedVariable, CVariableField)):
             return cexpr
         ty = unpack_typeref(cexpr.type)
         if not isinstance(ty, (SimTypeInt, SimTypeChar, SimTypeNum)) or ty.size != bits:
@@ -4248,6 +4313,17 @@ class CStructuredCodeGenerator(BaseStructuredCodeGenerator, Analysis, Serializab
         fp_cls = _FP_TYPES_BY_BITS.get(bits)
         if fp_cls is None:
             return cexpr
+        if is_deref:
+            # a memory read, e.g. the low lane of a wider variable read as *(unsigned long long *)&v: read the same
+            # bytes through an FP pointer instead, *(double *)&v
+            assert isinstance(cexpr, CUnaryOp)
+            ptr = cexpr.operand
+            if isinstance(ptr, CTypeCast) and isinstance(unpack_typeref(ptr.dst_type), SimTypePointer):
+                ptr = ptr.expr
+            if ptr.type is None:
+                return cexpr
+            fp_ptr = SimTypePointer(fp_cls()).with_arch(self.project.arch)
+            return CUnaryOp("Dereference", CTypeCast(None, fp_ptr, ptr, codegen=self), tags=cexpr.tags, codegen=self)
         return CReinterpret(ty, fp_cls(), cexpr, codegen=self)
 
     def _assign_converted(self, cdst: CExpression, csrc: CExpression, cast_other: bool = True, **kwargs) -> CAssignment:
@@ -4467,8 +4543,9 @@ class CStructuredCodeGenerator(BaseStructuredCodeGenerator, Analysis, Serializab
                     )
                 return CUnaryOp("Dereference", expr, codegen=self)
 
-        stride = 1 if base_type.size is None else base_type.size // self.project.arch.byte_width or 1
-        index, remainder = divmod(offset, stride)
+        # a pointee with no size, such as void, has no elements to index, so the whole offset is in bytes
+        stride = None if base_type.size is None else base_type.size // self.project.arch.byte_width or 1
+        index, remainder = (0, offset) if stride is None else divmod(offset, stride)
         if index != 0:
             index = CConstant(index, SimTypeInt(), codegen=self)
             kernel = expr
@@ -5701,6 +5778,9 @@ class CStructuredCodeGenerator(BaseStructuredCodeGenerator, Analysis, Serializab
             return operand.operand
         if expr.op in {"Neg", "Not"}:
             operand = self._fp_operand_bits(operand, expr.operand.bits)
+        elif expr.op in {"IsNaN", "IsInf", "IsFinite", "IsNormal"}:
+            # the classification macros read their operand as an FP value
+            operand = self._fp_view_of_int_lvalue(operand, expr.operand.bits)
         return CUnaryOp(
             expr.op,
             operand,
@@ -5790,10 +5870,12 @@ class CStructuredCodeGenerator(BaseStructuredCodeGenerator, Analysis, Serializab
 
         if expr.op in Expr.FLOAT_OPS:
             scalar = expr.vector_count is None
-            lhs = self._fp_view_of_int_lvalue(self._fp_constant(lhs, expr.operands[0], scalar), expr.operands[0].bits)
+            lhs = self._fp_view_of_int_lvalue(
+                self._fp_constant(lhs, expr.operands[0], scalar), expr.operands[0].bits, scalar
+            )
             if expr.op != "Scale":  # ldexp's exponent operand is an integer
                 rhs = self._fp_view_of_int_lvalue(
-                    self._fp_constant(rhs, expr.operands[1], scalar), expr.operands[1].bits
+                    self._fp_constant(rhs, expr.operands[1], scalar), expr.operands[1].bits, scalar
                 )
         else:
             # an integer operation on an FP-typed operand works on its bit pattern
@@ -5930,9 +6012,11 @@ class CStructuredCodeGenerator(BaseStructuredCodeGenerator, Analysis, Serializab
             and child.type is not None
         ):
             # this is a problem. sign-extension only happens when the SOURCE of the cast is signed
-            # a child whose type has no size (e.g., a function or a bottom type) is as wide as the conversion says
-            child_bits = child.type.size if child.type.size is not None else expr.from_bits
-            child_ty = self.default_simtype_from_bits(child_bits, expr.is_signed)
+            # child.type.size is None for a SimTypeBottom and 0 for a struct that reached us with no
+            # fields, and neither can be the width of an integer cast. The AIL conversion carries the
+            # source width, so fall back to it whenever the rendered type does not supply one.
+            child_size = child.type.size
+            child_ty = self.default_simtype_from_bits(child_size or expr.from_bits, expr.is_signed)
             child = CTypeCast(None, child_ty, child, codegen=self)
 
         return CTypeCast(None, dst_type.with_arch(self.project.arch), child, tags=expr.tags, codegen=self)
@@ -6360,14 +6444,24 @@ class ExpressionTypeCollector(CStructuredCodeWalker):
 
 class MakeTypecastsImplicit(CStructuredCodeWalker):
     @classmethod
-    def collapse(cls, dst_ty: SimType, child: CExpression) -> CExpression:
+    def collapse(cls, dst_ty: SimType, child: CExpression, assigned_to: SimType | None = None) -> CExpression:
+        """
+        Return child without the casts that do not change its value once it is converted to dst_ty.
+
+        :param assigned_to: The type child is assigned, passed or returned as; for an assigned variable, the type it is
+                            declared with. A cast that C needs for that conversion (see assignment_needs_cast) is kept.
+        """
         result = child
         if isinstance(child, CTypeCast):
             intermediate_ty = child.dst_type
             start_ty = child.src_type
 
-            # step 1: collapse pointer-integer casts of the same size
-            if qualifies_for_simple_cast(intermediate_ty, dst_ty) and qualifies_for_simple_cast(start_ty, dst_ty):
+            # step 1: collapse casts between integers and pointers of the same size, unless an assignment needs the cast
+            if (
+                qualifies_for_simple_cast(intermediate_ty, dst_ty)
+                and qualifies_for_simple_cast(start_ty, dst_ty)
+                and not (assigned_to is not None and assignment_needs_cast(child, assigned_to))
+            ):
                 result = child.expr
             # step 2: collapse integer conversions which are redundant
             if (
@@ -6387,22 +6481,28 @@ class MakeTypecastsImplicit(CStructuredCodeWalker):
 
         if result is not child:
             # TODO this is not the best since it prohibits things like the BinaryOp optimizer from working incrementally
-            return cls.collapse(dst_ty, result)
+            return cls.collapse(dst_ty, result, assigned_to=assigned_to)
         return result
 
     def handle_CAssignment(self, obj):
-        obj.rhs = self.collapse(obj.lhs.type, obj.rhs)
+        lhs_type = obj.lhs.type
+        assigned_to = lhs_type
+        if isinstance(obj.lhs, CVariable):
+            assert obj.codegen.cfunc is not None
+            assigned_to = obj.codegen.cfunc.declared_type(obj.lhs) or lhs_type
+        obj.rhs = self.collapse(lhs_type, obj.rhs, assigned_to=assigned_to)
         return super().handle_CAssignment(obj)
 
     def handle_CFunctionCall(self, obj: CFunctionCall):
         prototype_args = [] if obj.prototype is None else obj.prototype.args
         for i, (c_arg, arg_ty) in enumerate(zip(obj.args, prototype_args)):
-            obj.args[i] = self.collapse(arg_ty, c_arg)
+            obj.args[i] = self.collapse(arg_ty, c_arg, assigned_to=arg_ty)
         return super().handle_CFunctionCall(obj)
 
     def handle_CReturn(self, obj: CReturn):
         assert obj.codegen._func.prototype is not None
-        obj.retval = self.collapse(obj.codegen._func.prototype.returnty, obj.retval)
+        returnty = obj.codegen._func.prototype.returnty
+        obj.retval = self.collapse(returnty, obj.retval, assigned_to=returnty)
         return super().handle_CReturn(obj)
 
     @staticmethod
