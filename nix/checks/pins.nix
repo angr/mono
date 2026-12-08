@@ -19,6 +19,7 @@ let
         "5.3.1.0"
         "5.3.3.0"
         "5.4.1.0"
+        "5.4.2.0"
       ];
     };
   selectPython =
@@ -42,6 +43,7 @@ assert check "claripy" [ "z3_solver == 4.13.0.0" ] z3;
 assert check "claripy" [ "z3-solver==4.13.0.0" ] { z3-solver = "5.3.1.0"; };
 assert check "claripy" [ "z3-solver==4.13.0.0" ] { z3-solver = "5.3.3.0"; };
 assert check "claripy" [ "z3-solver==4.13.0.0" ] { z3-solver = "5.4.1.0"; };
+assert check "claripy" [ "z3-solver==4.13.0.0" ] { z3-solver = "5.4.2.0"; };
 assert check "cle" [ "pyelftools>=0.29" ] { pyelftools = "0.33"; };
 assert check "cle" [ "pyelftools" ] { pyelftools = "0.33"; };
 assert check "angr" [ "z3-solver-extra==99" ] z3;
@@ -56,6 +58,7 @@ assert reject (check "angr" [ "z3-solver==5.0.0.0" ] { z3-solver = "5.2.0.0"; })
 assert reject (check "angr" [ "z3-solver==5.0.0.0" ] { z3-solver = "5.3.1.0"; });
 assert reject (check "angr" [ "z3-solver==5.0.0.0" ] { z3-solver = "5.3.3.0"; });
 assert reject (check "angr" [ "z3-solver==5.0.0.0" ] { z3-solver = "5.4.1.0"; });
+assert reject (check "angr" [ "z3-solver==5.0.0.0" ] { z3-solver = "5.4.2.0"; });
 assert reject (check "cle" [ "pyelftools>=0.34" ] { pyelftools = "0.33"; });
 assert reject (check "cle" [ "pyelftools==0.32" ] { pyelftools = "0.33"; });
 assert select { } == "5.1.0.0";
@@ -67,6 +70,8 @@ assert select { project.dependencies = [ "z3-solver==5.3.3.0" ]; } == "5.3.3.0";
 assert select { build-system.requires = [ "Z3.Solver==5.3.3.0" ]; } == "5.3.3.0";
 assert select { project.dependencies = [ "z3-solver==5.4.1.0" ]; } == "5.4.1.0";
 assert select { build-system.requires = [ "Z3.Solver==5.4.1.0" ]; } == "5.4.1.0";
+assert select { project.dependencies = [ "z3-solver==5.4.2.0" ]; } == "5.4.2.0";
+assert select { build-system.requires = [ "Z3.Solver==5.4.2.0" ]; } == "5.4.2.0";
 assert
   select {
     project.dependencies = [ "z3-solver==5.3.1.0" ];
@@ -82,6 +87,11 @@ assert
     project.dependencies = [ "z3-solver==5.4.1.0" ];
     build-system.requires = [ "z3-solver==5.4.1.0" ];
   } == "5.4.1.0";
+assert
+  select {
+    project.dependencies = [ "z3-solver==5.4.2.0" ];
+    build-system.requires = [ "z3-solver==5.4.2.0" ];
+  } == "5.4.2.0";
 assert reject (select {
   project.dependencies = [ "z3-solver==99" ];
 });
@@ -103,6 +113,10 @@ assert reject (select {
 assert reject (select {
   project.dependencies = [ "z3-solver==5.4.1.0" ];
   build-system.requires = [ "z3-solver==5.3.3.0" ];
+});
+assert reject (select {
+  project.dependencies = [ "z3-solver==5.4.2.0" ];
+  build-system.requires = [ "z3-solver==5.4.1.0" ];
 });
 assert selectPython { } == "3.0.0";
 assert selectPython { project.dependencies = [ "pycparser" ]; } == "3.0.0";
