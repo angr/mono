@@ -21,7 +21,7 @@ from archinfo import Endness
 from archinfo.arch_arm import get_real_address_if_arm, is_arm_arch
 from archinfo.arch_soot import SootAddressDescriptor
 from cle.address_translator import AT
-from sortedcontainers import SortedDict
+from sortedcontainers import SortedDict, SortedSet
 
 import angr
 from angr import claripy
@@ -673,6 +673,12 @@ class CFGFast(ForwardAnalysis[CFGNode, CFGNode, CFGJob, int, object], CFGBase): 
 
     PROLOGUE_SCAN_PADDING = 64
     PRINTABLES = string.printable.replace("\x0b", "").replace("\x0c", "").encode()
+
+    # How much of a candidate run _repeating_tile_run_length reads before deciding it repeats at all. Long enough
+    # that a periodic window is not a coincidence, short enough that the check costs one small load per block on
+    # everything that is not filler.
+    TILE_PROBE_LENGTH = 64
+
     SPECIAL_THUNKS = {
         "AMD64": {
             bytes.fromhex("E807000000F3900FAEE8EBF9488D642408C3"): ("ret",),
@@ -722,6 +728,7 @@ class CFGFast(ForwardAnalysis[CFGNode, CFGNode, CFGJob, int, object], CFGBase): 
         nodecode_threshold=0.6,
         nodecode_step=16483,
         repeating_byte_run_threshold=64,
+        repeating_tile_run_threshold=1024,
         check_funcret_max_job=500,
         indirect_calls_always_return: bool | None = None,
         jumptable_resolver_resolves_calls: bool | None = None,
@@ -796,6 +803,13 @@ class CFGFast(ForwardAnalysis[CFGNode, CFGNode, CFGJob, int, object], CFGBase): 
                                         0x91 is `xchg ecx, eax` on x86), so linear disassembly would otherwise walk
                                         through them forever. Runs of the architecture's nop byte are exempt because
                                         execution really does flow through them. Set it to 0 to disable the check.
+        :param repeating_tile_run_threshold: The same, for a run of one repeated multi-byte tile (up to four bytes),
+                                        which decodes just as cleanly. Its default is far higher than the single-byte
+                                        one, because real code repeats short instruction sequences and padding
+                                        repeats multi-byte nops. Leaving out runs of one repeated byte, the longest
+                                        such run in angr's ELF and PE test binaries is 858 bytes of `66 90`
+                                        (`xchg ax, ax`) alignment padding, and the default is the next power of two
+                                        above it. Set it to 0 to disable the check.
         :param check_funcret_max_job:   When popping return-site jobs out of the job queue, angr will prioritize jobs
                                         for which the callee is known to return. This check may be slow when there are
                                         a large amount of jobs in different caller functions, and this situation often
@@ -965,6 +979,7 @@ class CFGFast(ForwardAnalysis[CFGNode, CFGNode, CFGJob, int, object], CFGBase): 
         self._nodecode_threshold = nodecode_threshold
         self._nodecode_step = nodecode_step
         self._repeating_byte_run_threshold = repeating_byte_run_threshold
+        self._repeating_tile_run_threshold = repeating_tile_run_threshold
         # a run of the nop byte is transparent -- execution really does flow through it into whatever follows -- so
         # repeating-byte-run detection must leave it alone. other padding bytes are not code, but they are still
         # padding rather than data we failed to recognize.
@@ -1017,6 +1032,8 @@ class CFGFast(ForwardAnalysis[CFGNode, CFGNode, CFGJob, int, object], CFGBase): 
         self._go_noreturn_funcs: dict[int, str] = {}
         self._go_resuming_funcs: dict[int, str] = {}
         self._go_stack_growth_funcs: dict[int, str] = {}
+        # entry of each Go function -> its runtime.deferreturn call site, from the pclntab
+        self._go_deferreturn_sites: dict[int, int] = {}
 
         # when True, jump/call targets loaded from registered read-only regions (e.g. PE IAT slots) are
         # constant-folded at lift time and consumed in _create_jobs without invoking indirect jump resolvers
@@ -1299,11 +1316,13 @@ class CFGFast(ForwardAnalysis[CFGNode, CFGNode, CFGJob, int, object], CFGBase): 
             else:
                 inside_region = addr < region_end
             if not inside_region:
+                is_sz = False
                 break
 
             # l.debug("Searching address %x", addr)
             val = self._load_a_byte_as_int(addr)
             if val is None:
+                is_sz = False
                 break
             if val == 0:
                 break
@@ -1345,14 +1364,17 @@ class CFGFast(ForwardAnalysis[CFGNode, CFGNode, CFGJob, int, object], CFGBase): 
             else:
                 inside_region = addr < region_end
             if not inside_region:
+                is_sz = False
                 break
 
             # l.debug("Searching address %x", addr)
             val0 = self._load_a_byte_as_int(addr)
             if val0 is None:
+                is_sz = False
                 break
             val1 = self._load_a_byte_as_int(addr + 1)
             if val1 is None:
+                is_sz = False
                 break
             if val0 == 0 and val1 == 0:
                 break
@@ -1439,6 +1461,51 @@ class CFGFast(ForwardAnalysis[CFGNode, CFGNode, CFGJob, int, object], CFGBase): 
             if matched < len(chunk):
                 break
         return length
+
+    def _repeating_tile_run_length(self, start_addr: int, min_length: int, max_period: int = 4) -> int:
+        """
+        Measure the run of one repeated multi-byte tile that begins at ``start_addr``.
+
+        :meth:`_repeating_byte_run_length` is the same rule for a tile one byte long, and keeps that case: a run
+        whose least period is 1 belongs to it, not here. The two are separate because they cannot share a
+        threshold: 64 bytes of one repeated byte is already conclusive, while 64 bytes of a repeated *sequence* is
+        not (see ``repeating_tile_run_threshold``).
+
+        Like :meth:`_repeating_byte_run_length`, this loads memory in bulk and is bounded by the enclosing region.
+
+        :param start_addr:  The address the run has to begin at.
+        :param min_length:  The shortest run that counts. A run shorter than ``TILE_PROBE_LENGTH`` never counts.
+        :param max_period:  The longest tile considered. Past four bytes no length threshold is safe: eight bytes
+                            is two instructions on a four-byte ISA, and angr's test binaries hold 1,024- and
+                            3,200-byte runs of genuinely repeated instruction pairs on `armel` and `aarch64`.
+        :return:            The length of the run, or 0 if it is shorter than ``min_length``.
+        """
+
+        inside, region_end = self._inside_regions_and_region_end(start_addr)
+        if not inside or region_end is None or region_end - start_addr < min_length:
+            return 0
+
+        head = self._fast_memory_load_bytes(start_addr, self.TILE_PROBE_LENGTH)
+        if head is None or len(head) < self.TILE_PROBE_LENGTH:
+            return 0
+        period = next((p for p in range(1, max_period + 1) if head[p:] == head[:-p]), None)
+        if period is None or period == 1:
+            return 0
+        tile = head[:period]
+
+        length = self.TILE_PROBE_LENGTH
+        while start_addr + length < region_end:
+            chunk = self._fast_memory_load_bytes(start_addr + length, min(0x1000, region_end - start_addr - length))
+            if not chunk:
+                break
+            # the tile continues at the phase the run has reached, not from its first byte
+            expected = (tile * (len(chunk) // period + 2))[length % period :][: len(chunk)]
+            if chunk == expected:
+                length += len(chunk)
+                continue
+            length += next(i for i, (a, b) in enumerate(zip(chunk, expected)) if a != b)
+            break
+        return length if length >= min_length else 0
 
     def _scan_for_fp_constants(self, start_addr: int, threshold: int = 4) -> int:
         """
@@ -2001,6 +2068,7 @@ class CFGFast(ForwardAnalysis[CFGNode, CFGNode, CFGJob, int, object], CFGBase): 
                 len(self._go_resuming_funcs),
             )
         self._apply_go_noreturn_funcs(create=True)
+        self._go_deferreturn_sites = self._find_go_deferreturn_sites()
 
         # Initialize variables used during analysis
         self._pending_jobs: PendingJobs = PendingJobs(self.kb, self._deregister_analysis_job)
@@ -2291,16 +2359,23 @@ class CFGFast(ForwardAnalysis[CFGNode, CFGNode, CFGJob, int, object], CFGBase): 
         elif self.project.arch.name == "X86":
             func_block_count = self.kb.functions.get_func_block_count(func_addr)
 
-            # determine if the function is __alloca_probe
-            if func_block_count == 4:
+            # determine if the function is a known Windows stack probe. Match the complete basic-block byte set,
+            # rather than a symbol name, since these helpers are just as important in stripped binaries.
+            if func_block_count in {3, 4}:
                 func = self.kb.functions.get_by_addr(func_addr)  # must exist
                 block_bytes = {func.get_block(block_addr).bytes for block_addr in func.block_addrs_set}
-                if block_bytes == {
+                is_msvc_alloca_probe = block_bytes == {
                     b"-\x00\x10\x00\x00\x85\x00\xeb\xe9",
                     b";\xc8r\n",
                     b"Q\x8dL$\x04+\xc8\x1b\xc0\xf7\xd0#\xc8\x8b\xc4%\x00\xf0\xff\xff;\xc8r\n",
                     b"\x8b\xc1Y\x94\x8b\x00\x89\x04$\xc3",
-                }:
+                }
+                is_mingw_chkstk_ms = block_bytes == {
+                    b"QP=\x00\x10\x00\x00\x8dL$\x0cr\x15",
+                    b"\x81\xe9\x00\x10\x00\x00\x83\t\x00-\x00\x10\x00\x00=\x00\x10\x00\x00w\xeb",
+                    b")\xc1\x83\t\x00XY\xc3",
+                }
+                if is_msvc_alloca_probe or is_mingw_chkstk_ms:
                     func.info["is_alloca_probe"] = True
                     self.kb.functions.add_key_func_addr("alloca_probe", func_addr)
 
@@ -2682,6 +2757,14 @@ class CFGFast(ForwardAnalysis[CFGNode, CFGNode, CFGJob, int, object], CFGBase): 
             job = self._pop_pending_job(returning=False)
             if job is not None:
                 self._insert_job(job)
+                return
+
+        if self._go_deferreturn_sites:
+            jobs = self._create_go_deferreturn_jobs()
+            if jobs:
+                for job in jobs:
+                    self._insert_job(job)
+                    self._register_analysis_job(job.func_addr, job)
                 return
 
         if self._use_eh_frame:
@@ -5447,10 +5530,11 @@ class CFGFast(ForwardAnalysis[CFGNode, CFGNode, CFGJob, int, object], CFGBase): 
                         nodes_to_remove.append(func_addr)
                         continue
 
-            if func_addr in self._function_addresses_from_symbols:
-                # the file's own symbol table names a function here, so this is not something the linear scan
-                # invented out of data. an instruction set the lifter does not implement looks exactly like data
-                # from here, and the tests below cannot tell the two apart.
+            if func_addr in self._function_addresses_from_symbols or (
+                self._start_at_entry and func_addr == self.project.entry
+            ):
+                # These starts come from the binary, not from scanning data. An instruction set the lifter does not
+                # implement looks exactly like data from here, and the tests below cannot tell the two apart.
                 continue
 
             if not (
@@ -5463,9 +5547,15 @@ class CFGFast(ForwardAnalysis[CFGNode, CFGNode, CFGJob, int, object], CFGBase): 
                 continue
 
             func = self.kb.functions.get_by_addr(func_addr)
+            in_macho_starts = func_addr in self._function_addresses_from_macho_starts
             for block_addr in sorted(func.block_addrs, reverse=True):
                 cfg_node = self.model.get_any_node(block_addr)
                 if cfg_node is not None and cfg_node.size > 0:
+                    if in_macho_starts and cfg_node.addr + cfg_node.size in self._unlifted_instruction_addrs:
+                        # a function-start entry may be a data atom, so unlike a symbol it does not exempt the
+                        # function. it only keeps a block that stops at an instruction Capstone decodes and the
+                        # lifter lacks from counting as a jump to data.
+                        continue
                     out_degree = self.model.graph.out_degree[cfg_node]
                     # is it jumping to data?
                     if out_degree == 0:
@@ -6266,17 +6356,22 @@ class CFGFast(ForwardAnalysis[CFGNode, CFGNode, CFGJob, int, object], CFGBase): 
             # A long run of one repeated byte is filler, never code. Many such runs decode cleanly (0x91 is
             # `xchg ecx, eax` on x86), so without this check linear disassembly walks the whole run and emits a
             # fall-through block every VEX_IRSB_MAX_INST instructions until the run ends. See issue #6968.
+            # A run of one repeated multi-byte tile does exactly the same thing and needs its own, longer,
+            # threshold -- see _repeating_tile_run_length.
+            run_length = 0
             if self._repeating_byte_run_threshold:
                 run_length = self._repeating_byte_run_length(
                     real_addr, self._repeating_byte_run_threshold, ignore=self._nop_byte
                 )
-                if run_length:
-                    # same distinction _next_code_addr_core makes: padding is alignment, anything else is data we
-                    # cannot decode. only the latter may feed the smart scan's skip-a-window heuristic -- real code
-                    # regularly starts right after a padding run.
-                    is_padding = self._load_a_byte_as_int(real_addr) in self._padding_bytes
-                    self._seg_list.occupy(real_addr, run_length, "alignment" if is_padding else "nodecode")
-                    return None, None, None, None
+            if not run_length and self._repeating_tile_run_threshold:
+                run_length = self._repeating_tile_run_length(real_addr, self._repeating_tile_run_threshold)
+            if run_length:
+                # same distinction _next_code_addr_core makes: padding is alignment, anything else is data we
+                # cannot decode. only the latter may feed the smart scan's skip-a-window heuristic -- real code
+                # regularly starts right after a padding run.
+                is_padding = self._load_a_byte_as_int(real_addr) in self._padding_bytes
+                self._seg_list.occupy(real_addr, run_length, "alignment" if is_padding else "nodecode")
+                return None, None, None, None
 
             distance = VEX_IRSB_MAX_SIZE
             # if there is exception handling code, check the distance between `addr` and the closest ending address
@@ -6621,6 +6716,9 @@ class CFGFast(ForwardAnalysis[CFGNode, CFGNode, CFGJob, int, object], CFGBase): 
                     if irsb_size == 0:
                         return None, None, None, None
 
+                    if self._is_unlifted_instruction(real_addr + irsb_size, is_thumb):
+                        self._unlifted_instruction_addrs.add(addr + irsb_size)
+
                 self._seg_list.occupy(real_addr, irsb_size, "code")
                 if nodecode_size > 0:
                     self._seg_list.occupy(real_addr + irsb_size, nodecode_size, "nodecode")
@@ -6679,6 +6777,25 @@ class CFGFast(ForwardAnalysis[CFGNode, CFGNode, CFGJob, int, object], CFGBase): 
 
         except (SimMemoryError, SimEngineError):
             return None, None, None, None
+
+    def _is_unlifted_instruction(self, addr: int, is_thumb: bool) -> bool:
+        """
+        Check whether the bytes at addr, where the lifter stopped, decode in Capstone to an instruction other than an
+        architecturally undefined one (UDF, UD0-UD2). Returns False when Capstone does not support the architecture or
+        nothing can be read at addr.
+
+        :param addr:        Address of the instruction, without the THUMB bit.
+        :param is_thumb:    Whether to decode as THUMB.
+        """
+        arch = self.project.arch
+        if not arch.capstone_support:
+            return False
+        data = self._fast_memory_load_bytes(addr, arch.max_inst_bytes)
+        if not data:
+            return False
+        md = arch.capstone_thumb if is_thumb else arch.capstone  # type: ignore
+        insn = next(md.disasm(data, addr, 1), None)
+        return insn is not None and insn.mnemonic not in {"udf", "ud0", "ud1", "ud2"}
 
     def _process_block_arch_specific(
         self, addr: int, cfg_node: CFGNode, irsb: pyvex.IRSB, func_addr: int, caller_gp: int | None = None
@@ -7000,9 +7117,9 @@ class CFGFast(ForwardAnalysis[CFGNode, CFGNode, CFGJob, int, object], CFGBase): 
                     del self.functions[existing_node.addr]
 
                 # update indirect_jumps_to_resolve
-                self._indirect_jumps_to_resolve = {
+                self._indirect_jumps_to_resolve = SortedSet(
                     ij for ij in self._indirect_jumps_to_resolve if ij.addr != existing_node.addr
-                }
+                )
 
                 self._remove_jobs_by_source_node_addr(existing_node.addr)
 
@@ -7087,6 +7204,60 @@ class CFGFast(ForwardAnalysis[CFGNode, CFGNode, CFGJob, int, object], CFGBase): 
         # LanguageDetector is the authority, but it costs seconds on binaries with large symbol
         # tables, so only consult it once a cheap marker suggests Go.
         return has_go_hint(self.project) and "go" in self.project.languages()
+
+    def _find_go_deferreturn_sites(self) -> dict[int, int]:
+        """
+        Map the entry of every Go function that has a runtime.deferreturn call site, as its pclntab record gives it,
+        to that call site.
+        """
+        sites = {}
+        for obj in self.project.loader.all_objects:
+            tab = getattr(obj, "gopclntab", None)
+            if tab is None:
+                continue
+            for func in tab.functions:
+                if not 0 < func.deferreturn < func.size:
+                    continue
+                entry = AT.from_lva(func.addr, obj).to_mva()
+                site = entry + func.deferreturn
+                if self._inside_regions(entry) and self._inside_regions(site):
+                    sites[entry] = site
+        return sites
+
+    def _create_go_deferreturn_jobs(self) -> list[CFGJob]:
+        """
+        Attach every runtime.deferreturn call site that no branch has reached to its Go function.
+
+        When a deferred call recovers a panic, the Go runtime resumes the panicking frame at this call. If all of a
+        function's defers are open-coded, nothing in the function branches there, and the complete scan would make the
+        code a function of its own. Each such site gets an exception edge from the function's last call before it,
+        other than a stack-growth call; after a call in the body the stack pointer is the one the site runs with.
+        """
+        jobs = []
+        sites, self._go_deferreturn_sites = self._go_deferreturn_sites, {}
+        for entry, site in sites.items():
+            # a site that decoded code already covers is reached, possibly inside a block that starts at the nop
+            # before it
+            if self._seg_list.is_occupied(site) or not self.kb.functions.contains_addr(entry):
+                continue
+            func = self.kb.functions.get_by_addr(entry)
+            callsites = [
+                addr
+                for addr in func.get_call_sites()
+                if addr < site and func.get_call_target(addr) not in self._go_stack_growth_funcs
+            ]
+            if not callsites:
+                continue
+            src_addr = max(callsites)
+            src_node = self.model.get_any_node(src_addr)
+            if src_node is None or src_node.function_address != entry or not src_node.instruction_addrs:
+                continue
+            ins_addr = src_node.instruction_addrs[-1]
+            assert isinstance(ins_addr, int)
+            jobs += self._create_jobs(
+                site, "Ijk_Exception", entry, None, src_addr, src_node, ins_addr, DEFAULT_STATEMENT, None
+            )
+        return jobs
 
     def _apply_go_noreturn_funcs(self, create: bool = False) -> None:
         """
