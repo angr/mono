@@ -9,7 +9,7 @@ import archinfo
 from archinfo import Endness
 
 from angr import claripy
-from angr.ailment import AILBlockViewer
+from angr.ailment import AILBlockViewer, BinaryOpKind, UnaryOpKind
 from angr.ailment.expression import (
     BinaryOp,
     Call,
@@ -206,7 +206,11 @@ class InlinedStringTransformationAILEngine(
         if isinstance(expr, StackBaseOffset):
             return True
         if isinstance(expr, UnaryOp):
-            return expr.op == "Reference" and isinstance(expr.operand, VirtualVariable) and expr.operand.was_stack
+            return (
+                expr.op == UnaryOpKind.Reference
+                and isinstance(expr.operand, VirtualVariable)
+                and expr.operand.was_stack
+            )
         if isinstance(expr, VirtualVariable):
             return expr.was_reg and expr.varid in self.state.stack_pointer_vvars
         if isinstance(expr, Phi):
@@ -217,9 +221,9 @@ class InlinedStringTransformationAILEngine(
                     return self._is_stack_pointer(vvar)
             return False
         if isinstance(expr, BinaryOp):
-            if expr.op == "Add":
+            if expr.op == BinaryOpKind.Add:
                 return self._is_stack_pointer(expr.operands[0]) != self._is_stack_pointer(expr.operands[1])
-            if expr.op == "Sub":
+            if expr.op == BinaryOpKind.Sub:
                 return self._is_stack_pointer(expr.operands[0]) and not self._is_stack_pointer(expr.operands[1])
         return False
 
@@ -431,7 +435,6 @@ class InlinedStringTransformationAILEngine(
         return None
 
     _handle_unop_GetMSBs = _handle_unop_Default
-    _handle_unop_unpack = _handle_unop_Default
     _handle_unop_Sqrt = _handle_unop_Default
     _handle_unop_RSqrtEst = _handle_unop_Default
 
@@ -586,6 +589,8 @@ class InlinedStringTransformationAILEngine(
     _handle_binop_ExpCmpNE = _handle_binop_Default
     _handle_binop_SarNV = _handle_binop_Default
     _handle_binop_ShrNV = _handle_binop_Default
+    _handle_binop_RolNV = _handle_binop_Default
+    _handle_binop_RorNV = _handle_binop_Default
     _handle_binop_ShlNV = _handle_binop_Default
     _handle_binop_CmpEQV = _handle_binop_Default
     _handle_binop_CmpNEV = _handle_binop_Default

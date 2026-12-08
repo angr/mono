@@ -3,9 +3,9 @@
   "components": {
     "angr": {
       "upstream": "https://github.com/angr/angr",
-      "commit": "fc86637ec3ff0f1fbe9150fdeb8f36447ec945e7",
-      "committed_at": "2026-12-05T12:00:18-07:00",
-      "subject": "AIL: restrict Expression.op to UnaryOp/BinaryOp and remove verbose_op (#7915)",
+      "commit": "93d016e520aa03428e56e889ade56f4138d3fbf9",
+      "committed_at": "2026-12-08T00:43:25-07:00",
+      "subject": "AIL: Add the RolNV and RorNV BinOps. Also add rewriters. (#7942)",
       "excluded": [],
       "sibling_sources_repointed_at_workspace": [
         "archinfo",
@@ -52,9 +52,9 @@
     },
     "archinfo": {
       "upstream": "https://github.com/angr/archinfo",
-      "commit": "fc1c7929962a750bb707286a26ed8e87c974aedf",
-      "committed_at": "2026-12-01T18:42:34Z",
-      "subject": "Update version to 10.0.9.dev0 [ci skip]",
+      "commit": "b9b48412fec251177a278d927b12a0b0e9b9370e",
+      "committed_at": "2026-12-07T11:32:40-07:00",
+      "subject": "[pre-commit.ci] pre-commit autoupdate (#400)",
       "excluded": [],
       "sibling_sources_repointed_at_workspace": []
     },
@@ -68,9 +68,9 @@
     },
     "cle": {
       "upstream": "https://github.com/angr/cle",
-      "commit": "16a4a8a60b63a0b98e6f3440073ae270a51d776c",
-      "committed_at": "2026-12-01T18:42:37Z",
-      "subject": "Update version to 10.0.9.dev0 [ci skip]",
+      "commit": "9bf94a484832b02b71bd759d4aec8c16601b398c",
+      "committed_at": "2026-12-07T13:09:30-07:00",
+      "subject": "[pre-commit.ci] pre-commit autoupdate (#897)",
       "excluded": [],
       "sibling_sources_repointed_at_workspace": [
         "archinfo",
@@ -103,15 +103,15 @@
     },
     "pyvex": {
       "upstream": "https://github.com/angr/pyvex",
-      "commit": "962f89b9dbb0044f81d14c75fe76338f183d8537",
-      "committed_at": "2026-12-02T22:20:20Z",
-      "subject": "Add tests for rep pushf.",
+      "commit": "61a2d1d547962b1fa2892985535e28ab5d2064bc",
+      "committed_at": "2026-12-07T23:32:34-07:00",
+      "subject": "Bump vex and add tests for EVEX immediate rotates. (#615)",
       "excluded": [
         ".gitmodules"
       ],
       "sibling_sources_repointed_at_workspace": [],
       "vendored_submodules": {
-        "vex": "a71314d779a15af1bd0d33da86e45a9cd841e8af"
+        "vex": "c0f8b78eef242e268034adc4cfafd28bda1e8dad"
       }
     },
     "tracer": {
@@ -123,7 +123,7 @@
       "sibling_sources_repointed_at_workspace": []
     }
   },
-  "imported_at": "2026-12-06T01:05:43+00:00",
+  "imported_at": "2026-12-08T11:51:05+00:00",
   "fixtures": {
     "binaries": {
       "upstream": "https://github.com/angr/binaries",

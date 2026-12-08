@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, cast
 
 from angr.ailment.expression import (
     ITE,
+    BinaryOpKind,
     ComboRegister,
     Const,
     Convert,
@@ -796,9 +797,9 @@ class SimEngineSSATraversal(SimEngineLightAIL[TraversalState, Value, None, None]
         a0 = self._expr(expr.operands[0])
         a1 = self._expr(expr.operands[1])
 
-        if expr.op == "Add":
+        if expr.op == BinaryOpKind.Add:
             sign = 1
-        elif expr.op == "Sub":
+        elif expr.op == BinaryOpKind.Sub:
             sign = -1
         else:
             return set()
@@ -908,6 +909,8 @@ class SimEngineSSATraversal(SimEngineLightAIL[TraversalState, Value, None, None]
     _handle_binop_ExpCmpNE = _unreachable
     _handle_binop_SarNV = _unreachable
     _handle_binop_ShrNV = _unreachable
+    _handle_binop_RolNV = _unreachable
+    _handle_binop_RorNV = _unreachable
     _handle_binop_ShlNV = _unreachable
     _handle_binop_CmpEQV = _unreachable
     _handle_binop_CmpNEV = _unreachable
@@ -932,6 +935,5 @@ class SimEngineSSATraversal(SimEngineLightAIL[TraversalState, Value, None, None]
     _handle_unop_Clz = _unreachable
     _handle_unop_Ctz = _unreachable
     _handle_unop_GetMSBs = _unreachable
-    _handle_unop_unpack = _unreachable
     _handle_unop_Sqrt = _unreachable
     _handle_unop_RSqrtEst = _unreachable

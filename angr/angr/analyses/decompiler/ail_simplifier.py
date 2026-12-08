@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any
 
 import networkx
 
-from angr.ailment import Address, AILBlockRewriter, AILBlockViewer
+from angr.ailment import Address, AILBlockRewriter, AILBlockViewer, BinaryOpKind, UnaryOpKind
 from angr.ailment.block import Block
 from angr.ailment.expression import (
     FLOAT_OPS,
@@ -47,7 +47,7 @@ from angr.ailment.statement import (
 from angr.ailment.utils import is_lsb_overwrite
 from angr.analyses.analysis import AnalysesHub, Analysis
 from angr.analyses.s_propagator import SPropagator
-from angr.analyses.s_reaching_definitions import SRDAModel, SReachingDefinitions
+from angr.analyses.s_reaching_definitions import SRDAModel, SReachingDefinitions, refresh_call_implicit_uses
 from angr.code_location import AILCodeLocation
 from angr.errors import AngrRuntimeError
 from angr.knowledge_plugins.functions.function import Function
@@ -225,7 +225,7 @@ class PartialConstantExprRewriter(AILBlockRewriter):
         self, expr_idx: int, expr: BinaryOp, stmt_idx: int, stmt: Statement, block: Block | None
     ):
         if (
-            expr.op == "And"
+            expr.op == BinaryOpKind.And
             and isinstance(expr.operands[0], VirtualVariable)
             and expr.operands[0].varid == self.varid
             and isinstance(expr.operands[1], Const)
@@ -2055,7 +2055,7 @@ class AILSimplifier(Analysis):
                 elif (
                     isinstance(eq.atom1, Convert)
                     and isinstance(eq.atom1.operand, UnaryOp)
-                    and eq.atom1.operand.op == "Reference"
+                    and eq.atom1.operand.op == UnaryOpKind.Reference
                     and isinstance(eq.atom1.operand.operand, Call)
                 ):
                     # register variable = Convert(&Call())
@@ -2301,6 +2301,7 @@ class AILSimplifier(Analysis):
             return False
         anything_removed = False
         while True:
+            removing_calls = bool(self._calls_to_remove)
             r, changed_block_keys = self._remove_dead_assignments()
             if not r:
                 break
@@ -2314,6 +2315,8 @@ class AILSimplifier(Analysis):
                     block for block in self.func_graph.nodes() if (block.addr, block.idx) in changed_block_keys
                 ]
                 self._reaching_definitions.update_after_block_edits(edited_blocks)
+                if removing_calls:
+                    refresh_call_implicit_uses(self._reaching_definitions, self.project, self.func.addr)
                 if _VERIFY_INCREMENTAL_RD:
                     self._verify_incremental_reaching_definitions()
             # propagation results are no longer reliable after removing statements
@@ -2683,7 +2686,7 @@ class AILSimplifier(Analysis):
         src = stmt.src
         return (
             isinstance(src, BinaryOp)
-            and src.op in {"AddF", "SubF", "MulF", "DivF"}
+            and src.op in {BinaryOpKind.AddF, BinaryOpKind.SubF, BinaryOpKind.MulF, BinaryOpKind.DivF}
             and all(isinstance(op, Const) and isinstance(op.value, float) for op in src.operands)
             # a copy propagated from another instruction is not the original op
             and src.tags.get("ins_addr") == stmt.tags.get("ins_addr")
@@ -2750,6 +2753,19 @@ class AILSimplifier(Analysis):
         return used_by
 
     def _find_cyclic_dependent_phis_and_dirty_vvars(self, rd: SRDAModel, dead_vvar_ids: set[int]) -> set[int]:
+        """
+        Find the phi, dirty, and register vvars that only depend on each other in cycles.
+
+        :param rd:              The SRDA model.
+        :param dead_vvar_ids:   IDs of the vvars that are already dead.
+        :return:                IDs of the vvars on cycles that nothing outside the cycles uses.
+        """
+        sites = rd.current_sites
+        if sites is None:
+            return self._find_cyclic_dependent_phis_and_dirty_vvars_py(rd, dead_vvar_ids)
+        return sites.cyclic_phi_and_dirty_vvars(dead_vvar_ids, rd.implicit_use_ids)
+
+    def _find_cyclic_dependent_phis_and_dirty_vvars_py(self, rd: SRDAModel, dead_vvar_ids: set[int]) -> set[int]:
         blocks_dict: dict[tuple[int, int], Block] = {(bb.addr, bb.idx): bb for bb in self.func_graph}
 
         dirty_vvar_ids = set()
@@ -3086,7 +3102,11 @@ class AILSimplifier(Analysis):
     @staticmethod
     def _statement_uses_ref_vvar(stmt: Statement, vvar_id: int) -> bool:
         def _handle_UnaryOp(expr_idx, expr, stmt_idx, stmt, block):  # pylint:disable=unused-argument
-            if expr.op == "Reference" and isinstance(expr.operand, VirtualVariable) and expr.operand.varid == vvar_id:
+            if (
+                expr.op == UnaryOpKind.Reference
+                and isinstance(expr.operand, VirtualVariable)
+                and expr.operand.varid == vvar_id
+            ):
                 raise HasRefVVarNotification
 
         walker = AILBlockViewer()

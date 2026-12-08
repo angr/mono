@@ -457,7 +457,6 @@ class PurityEngineAIL(SimEngineLightAIL[StateType, DataType_co, StmtDataType, Re
     _handle_unop_Clz = _handle_unop_default
     _handle_unop_Ctz = _handle_unop_default
     _handle_unop_GetMSBs = _handle_unop_default
-    _handle_unop_unpack = _handle_unop_default
     _handle_unop_Sqrt = _handle_unop_default
     _handle_unop_RSqrtEst = _handle_unop_default
 
@@ -641,6 +640,8 @@ class PurityEngineAIL(SimEngineLightAIL[StateType, DataType_co, StmtDataType, Re
     _handle_binop_ExpCmpNE = _handle_binop_default
     _handle_binop_SarNV = _handle_binop_default
     _handle_binop_ShrNV = _handle_binop_default
+    _handle_binop_RolNV = _handle_binop_default
+    _handle_binop_RorNV = _handle_binop_default
     _handle_binop_ShlNV = _handle_binop_default
     _handle_binop_CmpEQV = _handle_binop_default
     _handle_binop_CmpNEV = _handle_binop_default

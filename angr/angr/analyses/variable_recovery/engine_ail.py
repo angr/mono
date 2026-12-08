@@ -7,7 +7,16 @@ from typing import TYPE_CHECKING, TypeGuard, cast
 
 from angr import ailment, claripy
 from angr.ailment.constant import UNDETERMINED_SIZE
-from angr.ailment.expression import Array, FunctionLikeMacro, Let, RustEnum, StringLiteral, Struct
+from angr.ailment.expression import (
+    Array,
+    BinaryOpKind,
+    FunctionLikeMacro,
+    Let,
+    RustEnum,
+    StringLiteral,
+    Struct,
+    UnaryOpKind,
+)
 from angr.ailment.utils import is_lsb_extract, is_lsb_overwrite
 from angr.analyses.typehoon import typeconsts, typevars
 from angr.analyses.typehoon.translator import TypeTranslator
@@ -29,12 +38,75 @@ if TYPE_CHECKING:
 l = logging.getLogger(name=__name__)
 
 # libm-style FP ops the VEX converter emits for x87 math instructions (convert_vex.rs convert_math_*)
-_FP_MATH_UNOPS = frozenset({"Sqrt", "Sin", "Cos", "Tan", "Exp2", "Log2"})
-_FP_MATH_BINOPS = frozenset({"Atan2", "PRem", "PRem1"})
+_FP_MATH_UNOPS = frozenset(
+    {UnaryOpKind.Sqrt, UnaryOpKind.Sin, UnaryOpKind.Cos, UnaryOpKind.Tan, UnaryOpKind.Exp2, UnaryOpKind.Log2}
+)
+_FP_MATH_BINOPS = frozenset({BinaryOpKind.Atan2, BinaryOpKind.PRem, BinaryOpKind.PRem1})
 
 # architectures whose 128-bit scalar FP operations (VEX F128 ops) are common; elsewhere a 128-bit FP op is far more
 # likely a vector op, and the AIL of a unary vector op does not say so
 _QUAD_FP_ARCHES = frozenset({"S390X"})
+
+
+def load_string_from_loader(project, addr: int) -> bytes | None:
+    """Load a null-terminated string from the project loader's memory."""
+    s = b""
+    while True:
+        try:
+            chunk = project.loader.memory.load(addr, 8)
+            addr += 8
+        except KeyError:
+            return s or None
+
+        if b"\x00" in chunk:
+            s += chunk[: chunk.index(b"\x00")]
+            return s or None
+        s += chunk
+        if len(s) > 2048:
+            return s
+
+
+def format_string_arg_types(project, func_name: str, arg_values: list[int | None]) -> list | None:
+    """
+    Parse the format string of a call to a printf-family or scanf-family function.
+
+    :param arg_values:  The values of the integer constant arguments of the call. None for other arguments.
+    :return:            The types of the variadic arguments. None if the call does not have a format string.
+    """
+    is_scanf = "scanf" in func_name
+    is_printf = "printf" in func_name
+    if not is_scanf and not is_printf:
+        return None
+
+    # find the format string argument - it's the first char* constant argument
+    fmt_str = None
+    for value in arg_values:
+        if value is not None:
+            candidate = load_string_from_loader(project, value)
+            if candidate and b"%" in candidate:
+                fmt_str = candidate
+                break
+
+    if not fmt_str:
+        return None
+
+    parser_cls = ScanfFormatParser if is_scanf else FormatParser
+    parser = parser_cls(project=project)
+    fmt_str_list = [bytes([b]) for b in fmt_str]
+    components = parser.extract_components(fmt_str_list)
+
+    specifiers = [c for c in components if isinstance(c, FormatSpecifier)]
+    if not specifiers:
+        return None
+
+    arg_types = []
+    for spec in specifiers:
+        ty = spec.ty
+        if is_scanf and not isinstance(ty, SimTypePointer):
+            # scanf arguments are pointers to the destination type
+            ty = SimTypePointer(ty)
+        arg_types.append(ty)
+    return arg_types
 
 
 class SimEngineVRAIL(
@@ -574,59 +646,14 @@ class SimEngineVRAIL(
         """
         if call_args is None:
             return None
-
-        is_scanf = "scanf" in func_name
-        is_printf = "printf" in func_name
-        if not is_scanf and not is_printf:
-            return None
-
-        # find the format string argument - it's the first char* constant argument
-        fmt_str = None
-        for arg_expr in call_args:
-            if isinstance(arg_expr, ailment.Expr.Const) and isinstance(arg_expr.value, int):
-                candidate = self._load_string_from_loader(arg_expr.value)
-                if candidate and b"%" in candidate:
-                    fmt_str = candidate
-                    break
-
-        if not fmt_str:
-            return None
-
-        parser_cls = ScanfFormatParser if is_scanf else FormatParser
-        parser = parser_cls(project=self.project)
-        fmt_str_list = [bytes([b]) for b in fmt_str]
-        components = parser.extract_components(fmt_str_list)
-
-        specifiers = [c for c in components if isinstance(c, FormatSpecifier)]
-        if not specifiers:
-            return None
-
-        arg_types = []
-        for spec in specifiers:
-            ty = spec.ty
-            if is_scanf and not isinstance(ty, SimTypePointer):
-                # scanf arguments are pointers to the destination type
-                ty = SimTypePointer(ty)
-            arg_types.append(ty)
-        return arg_types
+        values = [
+            arg.value if isinstance(arg, ailment.Expr.Const) and isinstance(arg.value, int) else None
+            for arg in call_args
+        ]
+        return format_string_arg_types(self.project, func_name, values)
 
     def _load_string_from_loader(self, addr: int) -> bytes | None:
-        """Load a null-terminated string from the project loader's memory."""
-        s = b""
-        while True:
-            try:
-                chunk = self.project.loader.memory.load(addr, 8)
-                addr += 8
-            except KeyError:
-                return s or None
-
-            if b"\x00" in chunk:
-                s += chunk[: chunk.index(b"\x00")]
-                return s or None
-            s += chunk
-            if len(s) > 2048:
-                break
-        return s or None
+        return load_string_from_loader(self.project, addr)
 
     def _apply_format_string_type_constraints(
         self, func_name: str, prototype: SimTypeFunction | None, args: list, call_args
@@ -1742,10 +1769,10 @@ class SimEngineVRAIL(
 
         if expr.op in _FP_MATH_BINOPS:
             return self._fp_math_result(expr, (r0, r1))
-        if expr.op == "Scale":
+        if expr.op == BinaryOpKind.Scale:
             # ldexp(x, n): only x is a float
             return self._fp_math_result(expr, (r0,))
-        if expr.op == "Round":
+        if expr.op == BinaryOpKind.Round:
             # Round(rm, x): x and the result are floats
             return self._fp_math_result(expr, (r1,))
         return RichR(self.state.top(expr.bits))
@@ -1777,6 +1804,8 @@ class SimEngineVRAIL(
     _handle_binop_ExpCmpNE = _handle_binop_Default
     _handle_binop_SarNV = _handle_binop_Default
     _handle_binop_ShrNV = _handle_binop_Default
+    _handle_binop_RolNV = _handle_binop_Default
+    _handle_binop_RorNV = _handle_binop_Default
     _handle_binop_ShlNV = _handle_binop_Default
     _handle_binop_PermV = _handle_binop_Default
     _handle_binop_Set = _handle_binop_Default
@@ -1900,6 +1929,5 @@ class SimEngineVRAIL(
     _handle_unop_Clz = _handle_unop_Default
     _handle_unop_Ctz = _handle_unop_Default
     _handle_unop_GetMSBs = _handle_unop_Default
-    _handle_unop_unpack = _handle_unop_Default
     _handle_unop_Sqrt = _handle_unop_Default
     _handle_unop_RSqrtEst = _handle_unop_Default

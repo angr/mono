@@ -761,10 +761,6 @@ class SimEngineAILSimState(SimEngineLightAIL[StateType, DataType, bool, None]):
         return claripy.Concat(*bits)
 
     @ail_unop_handler
-    def _handle_unop_unpack(self, expr: ailment.expression.UnaryOp) -> DataType:
-        raise NotImplementedError("Not sure what the semantics of this op are")
-
-    @ail_unop_handler
     def _handle_unop_Sqrt(self, expr: ailment.expression.UnaryOp) -> DataType:
         raise NotImplementedError("Not sure how to express this in claripy")
 
@@ -1064,6 +1060,14 @@ class SimEngineAILSimState(SimEngineLightAIL[StateType, DataType, bool, None]):
 
     @ail_binop_handler
     def _handle_binop_ShrNV(self, expr: ailment.expression.BinaryOp) -> DataType:
+        raise NotImplementedError("Not sure of the semantics of this op")
+
+    @ail_binop_handler
+    def _handle_binop_RolNV(self, expr: ailment.expression.BinaryOp) -> DataType:
+        raise NotImplementedError("Not sure of the semantics of this op")
+
+    @ail_binop_handler
+    def _handle_binop_RorNV(self, expr: ailment.expression.BinaryOp) -> DataType:
         raise NotImplementedError("Not sure of the semantics of this op")
 
     @ail_binop_handler
