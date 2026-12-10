@@ -10,6 +10,7 @@ class ASubADiv(PeepholeOptimizationExprBase):
 
     NAME = "a - a / N => a * (N - 1) / N"
     expr_classes = (BinaryOp,)
+    expr_ops = (BinaryOpKind.Sub,)
 
     def optimize(self, expr: BinaryOp, **kwargs):
         if expr.op == BinaryOpKind.Sub and len(expr.operands) == 2:
@@ -29,7 +30,7 @@ class ASubADiv(PeepholeOptimizationExprBase):
                         expr1.idx,
                         BinaryOpKind.Div,
                         [mul, Const(self.manager.next_atom(), N, expr.bits, **expr1.tags)],
-                        False,
+                        expr1.signed,
                         **expr1.tags,
                     )
 

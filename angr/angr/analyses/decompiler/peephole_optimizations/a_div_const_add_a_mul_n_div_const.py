@@ -10,6 +10,7 @@ class ADivConstAddAMulNDivConst(PeepholeOptimizationExprBase):
 
     NAME = "a / N0 + (a * N1) / N0 => a * (N1 + 1) / N0"
     expr_classes = (BinaryOp,)
+    expr_ops = (BinaryOpKind.Add,)
 
     def optimize(self, expr: BinaryOp, **kwargs):
         if expr.op == BinaryOpKind.Add and len(expr.operands) == 2:
@@ -20,6 +21,7 @@ class ADivConstAddAMulNDivConst(PeepholeOptimizationExprBase):
                 and isinstance(op0.operands[1], Const)
                 and isinstance(op1, BinaryOp)
                 and op1.op == BinaryOpKind.Div
+                and op0.signed == op1.signed
                 and isinstance(op1.operands[1], Const)
                 and isinstance(op1.operands[0], BinaryOp)
                 and op1.operands[0].op == BinaryOpKind.Mul
@@ -46,6 +48,6 @@ class ADivConstAddAMulNDivConst(PeepholeOptimizationExprBase):
                             False,
                             **op0.tags,
                         )
-                        return BinaryOp(expr.idx, BinaryOpKind.Div, [mul, N0], False, **expr.tags)
+                        return BinaryOp(expr.idx, BinaryOpKind.Div, [mul, N0], op0.signed, **expr.tags)
 
         return None

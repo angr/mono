@@ -10,6 +10,7 @@ class AMulConstDivShrConst(PeepholeOptimizationExprBase):
 
     NAME = "(A * N0 / N1) >> N2 => (A * (N0 / 2 ** N2) / N1)"
     expr_classes = (BinaryOp,)
+    expr_ops = (BinaryOpKind.Shr,)
 
     def optimize(self, expr: BinaryOp, **kwargs):
         if (
@@ -42,6 +43,6 @@ class AMulConstDivShrConst(PeepholeOptimizationExprBase):
                     False,
                     **inner.tags,
                 )
-                return BinaryOp(expr.idx, BinaryOpKind.Div, [mul, N1], False, **expr.tags)
+                return BinaryOp(expr.idx, BinaryOpKind.Div, [mul, N1], expr.operands[0].signed, **expr.tags)
 
         return None
