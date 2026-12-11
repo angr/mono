@@ -312,9 +312,11 @@
               ''
                 mkdir -p ci/tests nix
                 cp ${./ci/tests/test_nix_pyvex_recipe.py} ci/tests/test_nix_pyvex_recipe.py
+                cp ${./ci/tests/test_nix_pyvex_nanobind.py} ci/tests/test_nix_pyvex_nanobind.py
                 cp ${./nix/pyvex_build_system.py} nix/pyvex_build_system.py
+                cp ${./nix/pyvex_nanobind_package.py} nix/pyvex_nanobind_package.py
                 python3 -P -c 'import tomlkit, packaging'
-                python3 -P -m unittest discover -v -s ci/tests -p test_nix_pyvex_recipe.py
+                python3 -P -m unittest discover -v -s ci/tests -p 'test_nix_pyvex*.py'
                 touch $out
               '';
           import-smoke =

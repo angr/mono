@@ -1,6 +1,7 @@
 # The four compiled artifacts angr's runtime needs, each in its own derivation.
 #
-#   libpyvex.so           pyvex's C library and the vendored libVEX
+#   libpyvex.so           pyvex's C library and the vendored libVEX, and
+#                         (nanobind layout) the extension module pyvex._pyvex
 #   unicornlib.so         angr's unicorn engine glue, linked against libpyvex
 #   rustylib.abi3.so      angr's Rust extension (clarirs, icicle), linked against libz3
 #   pypcode_native*.so    pypcode's nanobind extension, plus the sleigh compiler
@@ -39,11 +40,15 @@ let
   z3LibraryDir = "${z3-solver}/${python.sitePackages}/z3/lib";
 
   unicornLayout = import ./unicornlib-layout.nix lib angrSrc;
+  pyvexLayout = import ./pyvex-layout.nix lib pyvexSrc;
 in
 rec {
 
   # --------------------------------------------------------------- libpyvex --
   #
+  # pyvex-layout.nix says from the tree which of the two bindings it has.
+  pyvex-native = if pyvexLayout == "cffi" then pyvexNativeCffi else pyvexNativeNanobind;
+
   # CMake builds libVEX as a static library, links libpyvex.so against it,
   # generates vex/pub/libvex_guest_offsets.h with a host tool, copies the
   # public headers into pyvex/include, and runs make_ffi.py to emit
@@ -52,7 +57,7 @@ rec {
   # vex_ffi.py is a Python file and still belongs here: make_ffi.py derives it
   # from the C headers, so it is an output of the native build, not an input to
   # it. The Python derivation copies it in from this store path.
-  pyvex-native = pkgs.stdenv.mkDerivation {
+  pyvexNativeCffi = pkgs.stdenv.mkDerivation {
     pname = "pyvex-native";
     version = pyvexVersion;
 
@@ -96,6 +101,65 @@ rec {
       # target, which has no install() rule, so take it from there -- unicornlib
       # fails on `libvex.h: No such file` otherwise. This runs in the cmake
       # build directory, one below the source root.
+      cp -r ../pyvex/include/. $out/include/
+    '';
+
+    passthru.libraryFile = pyvexLibrary;
+  };
+
+  # The same CMake project, which now also builds the extension module
+  # pyvex._pyvex with nanobind and writes its type stub `_pyvex.pyi` by
+  # importing it. The module finds libpyvex through the RPATH `$ORIGIN/lib`, as
+  # in a wheel: python.nix puts both into the package, the module beside
+  # `lib/`. Here `pyvex/lib` links to `lib`, so the module resolves inside this
+  # output as well. lib/ and include/ keep the layout unicornlib and
+  # natives-all read.
+  pyvexNativeNanobind = pkgs.stdenv.mkDerivation {
+    pname = "pyvex-native";
+    version = pyvexVersion;
+
+    src = subtree pyvexSrc "pyvex-native-src" [
+      "CMakeLists.txt"
+      "pyvex_c"
+      "vex"
+      "gen_native_tables.py"
+    ];
+
+    nativeBuildInputs = [
+      pkgs.cmake
+      pkgs.ninja
+      python
+      python.pkgs.nanobind
+    ];
+
+    buildInputs = [ python ];
+
+    # As above: the install rules and the header copy write into the source
+    # tree's pyvex/ directory.
+    postPatch = ''
+      mkdir -p pyvex/include pyvex/lib
+    '';
+
+    cmakeFlags = [
+      "-DCMAKE_INSTALL_PREFIX=${placeholder "out"}"
+      "-DPython_EXECUTABLE=${python.withPackages (ps: [ ps.nanobind ])}/bin/python3"
+      # find_package(nanobind CONFIG) has no hint of its own; under
+      # scikit-build-core the nanobind package adds this directory.
+      "-Dnanobind_DIR=${python.pkgs.nanobind}/${python.sitePackages}/nanobind/cmake"
+      # What scikit-build-core passes for pyproject.toml's `py-api = "cp312"`:
+      # with it STABLE_ABI takes effect and the module is `_pyvex.abi3.so`, as
+      # in the published wheel; without it CMake builds a cpython-312 module.
+      "-DSKBUILD_SABI_COMPONENT=Development.SABIModule"
+    ];
+
+    postInstall = ''
+      mkdir -p $out/lib $out/include
+      mv $out/pyvex/lib/* $out/lib/
+      rmdir $out/pyvex/lib
+      ln -s ../lib $out/pyvex/lib
+      rm -r $out/pyvex/include
+      test -f $out/pyvex/_pyvex.abi3.so
+      test -f $out/pyvex/_pyvex.pyi
       cp -r ../pyvex/include/. $out/include/
     '';
 

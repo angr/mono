@@ -121,6 +121,61 @@ let
       assert "unicornlib" not in s, "angr's setup.py builds unicornlib again"
     '';
   };
+
+  # How the pyvex tree binds its C library; native.nix asks the same question.
+  pyvexLayout = import ./pyvex-layout.nix lib sources.pyvex;
+
+  # Whether a source file contains a string. Not lib.hasInfix: its
+  # `.*infix.*` match overflows the evaluator's stack on a file the size of
+  # angr's cfg_fast.py (338 KB).
+  fileContains =
+    file: needle:
+    builtins.length (builtins.split (lib.escapeRegex needle) (builtins.readFile file)) > 1;
+
+  # archinfo reads pyvex's guest register offsets, and where it reads them
+  # moved with the binding: pyvex.vex_ffi.guest_offsets (cffi) or
+  # pyvex.pvc.guest_offsets (nanobind; angr/archinfo 62a464d9). A tree that
+  # reads neither is not judged here.
+  archinfoArch = sources.archinfo + "/archinfo/arch.py";
+  archinfoReadsOffsetsFrom =
+    if fileContains archinfoArch "_pyvex.pvc.guest_offsets" then
+      "nanobind"
+    else if fileContains archinfoArch "_pyvex.vex_ffi.guest_offsets" then
+      "cffi"
+    else
+      pyvexLayout;
+  # Each Arch() reads those offsets, and importing archinfo makes one, so a
+  # mismatch fails `import archinfo` with AttributeError.
+  pyvexMatchesArchinfo =
+    archinfoReadsOffsetsFrom == pyvexLayout
+    || throw (
+      if pyvexLayout == "nanobind" then
+        "archinfo reads pyvex.vex_ffi.guest_offsets, which the nanobind pyvex (angr/pyvex 772960cb and later) "
+        + "no longer has, so importing archinfo raises AttributeError: rebase archinfo onto angr/archinfo 62a464d9 "
+        + "(\"Fixes for pyvex nanobind\") or later, or build pyvex from a commit before 772960cb"
+      else
+        "archinfo reads pyvex.pvc.guest_offsets, which only the nanobind pyvex (angr/pyvex 772960cb and later) "
+        + "has, so importing archinfo raises AttributeError: build pyvex from 772960cb or later, or archinfo "
+        + "from a commit before angr/archinfo 62a464d9"
+    );
+
+  # angr before angr/angr f13e6b3c ("Migration fixes for pyvex nanobind")
+  # passes pyvex.ffi.from_buffer(...) to register_readonly_region. It builds
+  # and imports against the nanobind pyvex, and CFGFast raises AttributeError
+  # on ARM, MIPS and Windows x86, where it registers read-only regions. That
+  # is what angr's own CI does with such a tree, so it is said, not refused.
+  angrPyvexWarning =
+    if
+      pyvexLayout == "nanobind"
+      && fileContains (sources.angr + "/angr/analyses/cfg/cfg_fast.py") "pyvex.ffi.from_buffer"
+    then
+      builtins.trace (
+        "warning: this angr tree predates angr/angr f13e6b3c and calls pyvex.ffi, which the nanobind pyvex "
+        + "does not have: CFGFast on ARM, MIPS and Windows x86 will raise AttributeError. Rebase angr onto "
+        + "f13e6b3c or later."
+      )
+    else
+      x: x;
 in
 self: super: {
 
@@ -171,7 +226,11 @@ self: super: {
   #
   # scikit-build-core normally compiles libVEX and libpyvex through CMake.
   # Use setuptools to package the artifacts supplied by pyvex-native.
-  pyvex = self.buildPythonPackage {
+  pyvex =
+    assert pyvexMatchesArchinfo;
+    if pyvexLayout == "cffi" then self.pyvexCffi else self.pyvexNanobind;
+
+  pyvexCffi = self.buildPythonPackage {
     pname = "pyvex";
     version = versionOf sources.pyvex "pyvex/__init__.py" "__version__";
     pyproject = true;
@@ -216,6 +275,70 @@ self: super: {
 
     doCheck = false;
     pythonImportsCheck = [ "pyvex" ];
+
+    meta = {
+      description = "Python interface to libVEX and VEX IR";
+      homepage = "https://github.com/angr/pyvex";
+      license = with lib.licenses; [
+        bsd2
+        gpl2Only
+      ];
+    };
+  };
+
+  # The nanobind layout: the extension module and its stub come from
+  # pyvex-native and go beside lib/, where the module's RPATH ($ORIGIN/lib)
+  # finds libpyvex. pyvex_nanobind_package.py drops the nanobind build
+  # requirement, which only the CMake build in pyvex-native needed.
+  pyvexNanobind = self.buildPythonPackage {
+    pname = "pyvex";
+    version = versionOf sources.pyvex "pyvex/__init__.py" "__version__";
+    pyproject = true;
+
+    src = subtreeExcept sources.pyvex "pyvex-python-src" [
+      "vex"
+      "pyvex_c"
+      "CMakeLists.txt"
+      "gen_native_tables.py"
+      "fuzzing"
+      "tests"
+      ".github"
+    ];
+
+    build-system = [ self.setuptools ];
+    nativeBuildInputs = [
+      self.packaging
+      self.tomlkit
+    ];
+
+    postPatch = ''
+      python3 -P ${./pyvex_build_system.py}
+      python3 -P ${./pyvex_nanobind_package.py}
+
+      mkdir -p pyvex/lib pyvex/include
+      cp ${natives.pyvex-native}/lib/${natives.pyvex-native.libraryFile} pyvex/lib/
+      cp -r ${natives.pyvex-native}/include/. pyvex/include/
+      cp ${natives.pyvex-native}/pyvex/_pyvex.abi3.so ${natives.pyvex-native}/pyvex/_pyvex.pyi pyvex/
+      chmod -R u+w pyvex/lib pyvex/include pyvex/_pyvex.abi3.so pyvex/_pyvex.pyi
+    '';
+
+    dependencies = [ self.bitstring ];
+
+    doCheck = false;
+    pythonImportsCheck = [ "pyvex" ];
+
+    # Importing is not lifting: lift one block through libVEX from the
+    # installed package, so a module that loads but cannot lift fails here.
+    preDistPhases = [ "pyvexLiftCheckPhase" ];
+    pyvexLiftCheckPhase = ''
+      (cd "$NIX_BUILD_TOP" && PYTHONPATH="$out/${python.sitePackages}:$PYTHONPATH" python3 -P -c '
+      import pyvex
+      assert pyvex.__file__.startswith("'"$out"'/"), pyvex.__file__
+      irsb = pyvex.lift(b"\x55\x48\x89\xe5\xc3", 0x400000, pyvex.ARCH_AMD64)
+      assert irsb.jumpkind == "Ijk_Ret" and irsb.instructions == 3 and irsb.statements, irsb
+      assert pyvex.pvc.guest_offsets[("amd64", "rip")] == pyvex.ARCH_AMD64.ip_offset
+      ')
+    '';
 
     meta = {
       description = "Python interface to libVEX and VEX IR";
@@ -379,7 +502,7 @@ self: super: {
   };
 
   # ---------------------------------------------------------------- angr --
-  angr = self.buildPythonPackage {
+  angr = angrPyvexWarning self.buildPythonPackage {
     pname = "angr";
     version = versionOf sources.angr "angr/__init__.py" "__version__";
     pyproject = true;
