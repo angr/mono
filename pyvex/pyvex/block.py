@@ -10,7 +10,6 @@ from .data_ref import DataRef
 from .enums import VEXObject
 from .errors import SkipStatementsError
 from .expr import Const, RdTmp
-from .native import pvc
 from .stmt import (
     CAS,
     LLSC,
@@ -22,7 +21,6 @@ from .stmt import (
     LoadG,
     WrTmp,
     get_enum_from_int,
-    get_int_from_enum,
 )
 from .types import Arch
 
@@ -93,9 +91,8 @@ class IRSB(VEXObject):
         cross_insn_opt=True,
     ):
         """
-        :param data:                The bytes to lift. Can be either a string of bytes or a cffi buffer object.
+        :param data:                The bytes to lift.
                                     You may also pass None to initialize an empty IRSB.
-        :type data:                 str or bytes or cffi.FFI.CData or None
         :param int mem_addr:        The address to lift the data at.
         :param arch:                The architecture to lift the data as.
         :param max_inst:            The maximum number of instructions to lift. (See note below)
@@ -686,13 +683,6 @@ class IRTypeEnv(VEXObject):
     @staticmethod
     def _from_c(arch, c_tyenv):
         return IRTypeEnv(arch, [get_enum_from_int(c_tyenv.types[t], "IRType") for t in range(c_tyenv.types_used)])
-
-    @staticmethod
-    def _to_c(tyenv):
-        c_tyenv = pvc.emptyIRTypeEnv()
-        for ty in tyenv.types:
-            pvc.newIRTemp(c_tyenv, get_int_from_enum(ty))
-        return c_tyenv
 
     def typecheck(self):
         for ty in self.types:

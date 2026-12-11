@@ -3,9 +3,9 @@
   "components": {
     "angr": {
       "upstream": "https://github.com/angr/angr",
-      "commit": "3350a1e61b793b3a08af647db44cea000c268ba3",
-      "committed_at": "2026-12-10T00:35:32-07:00",
-      "subject": "Peephole: Dispatch expression optimizers by operator. (#7956)",
+      "commit": "ad2ac5958343216c0b03564c1d0ca432b4909a2c",
+      "committed_at": "2026-12-10T13:27:55-07:00",
+      "subject": "Fixes for pyvex buffer api migration (#7963)",
       "excluded": [],
       "sibling_sources_repointed_at_workspace": [
         "archinfo",
@@ -87,8 +87,8 @@
     },
     "pypcode": {
       "upstream": "https://github.com/angr/pypcode",
-      "commit": "8a856d4c3c0c6b066effc812fe884b3989b93422",
-      "committed_at": "2026-11-23T14:03:32-07:00",
+      "commit": "c43e8d3c5cdbfc03b63ac27af84b49931442dbb1",
+      "committed_at": "2026-12-10T15:40:05-07:00",
       "subject": "[pre-commit.ci] pre-commit autoupdate",
       "excluded": [],
       "sibling_sources_repointed_at_workspace": []
@@ -103,9 +103,9 @@
     },
     "pyvex": {
       "upstream": "https://github.com/angr/pyvex",
-      "commit": "4022088ef799b187c6243942965031bc397f820d",
-      "committed_at": "2026-12-09T16:36:38-07:00",
-      "subject": "prevent reading cache if it could result in local-user-to-local-user privesc (#598)",
+      "commit": "6faf6c80d304fa324d03397de926d6323fd5b323",
+      "committed_at": "2026-12-10T13:27:49-07:00",
+      "subject": "Lift from any object supporting the buffer protocol (#618)",
       "excluded": [
         ".gitmodules"
       ],
@@ -123,7 +123,7 @@
       "sibling_sources_repointed_at_workspace": []
     }
   },
-  "imported_at": "2026-12-10T11:51:43+00:00",
+  "imported_at": "2026-12-11T11:51:41+00:00",
   "fixtures": {
     "binaries": {
       "upstream": "https://github.com/angr/binaries",
