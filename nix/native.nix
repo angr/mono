@@ -183,6 +183,14 @@ rec {
       PATCH
     '';
 
+    # CMake compiles each source by its absolute path, which holds the build
+    # directory, and assert() keeps that path in __FILE__. The directory is
+    # random per build, so without this map no two builds give the same
+    # library. make compiled relative paths and never had the problem.
+    preConfigure = ''
+      export NIX_CFLAGS_COMPILE="$NIX_CFLAGS_COMPILE -ffile-prefix-map=$NIX_BUILD_TOP=/build"
+    '';
+
     cmakeFlags = [
       "-DCMAKE_SKIP_BUILD_RPATH=OFF"
       "-DCMAKE_BUILD_RPATH=${pyvex-native}/lib"

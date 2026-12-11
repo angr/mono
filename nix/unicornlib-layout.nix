@@ -24,19 +24,28 @@ let
 
   setupBuildsIt = lib.hasInfix "def build_unicornlib():\n" setup;
   skbuildBackend = lib.hasInfix ''build-backend = "scikit_build_core.setuptools.build_meta"'' pyproject;
+  cmakeTakesPyvexPaths = lib.hasInfix "\${PYVEX_LIB_PATH}" cmakeLists;
+  cmakeImportsPyvex = lib.hasInfix "import pathlib, pyvex;" cmakeLists;
 in
 if has "native/unicornlib/Makefile" && setupBuildsIt then
   "make"
-else if setupBuildsIt && lib.hasInfix "\${PYVEX_LIB_PATH}" cmakeLists then
+else if setupBuildsIt && cmakeTakesPyvexPaths then
   "cmake-setup"
-else if !setupBuildsIt && skbuildBackend && lib.hasInfix "import pathlib, pyvex;" cmakeLists then
+else if !setupBuildsIt && skbuildBackend && cmakeImportsPyvex then
   "scikit-build"
 else
   throw (
     "angr's unicornlib build changed shape: "
     + "Makefile ${if has "native/unicornlib/Makefile" then "present" else "absent"}, "
     + "build_unicornlib() in setup.py ${if setupBuildsIt then "present" else "absent"}, "
-    + "scikit-build-core backend ${if skbuildBackend then "present" else "absent"}. "
+    + "scikit-build-core backend ${if skbuildBackend then "present" else "absent"}, "
+    + "CMakeLists.txt ${
+      if !has "native/unicornlib/CMakeLists.txt" then
+        "absent"
+      else
+        "present, uses \${PYVEX_LIB_PATH}: ${if cmakeTakesPyvexPaths then "yes" else "no"}, "
+        + "finds pyvex with \"import pathlib, pyvex;\": ${if cmakeImportsPyvex then "yes" else "no"}"
+    }. "
     + "mono's nix/unicornlib-layout.nix knows make, cmake-setup and scikit-build; "
     + "teach it the new one rather than building angr without Unicorn"
   )
