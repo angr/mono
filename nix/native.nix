@@ -37,6 +37,8 @@ let
   unicornLibrary = "unicornlib${sharedLibraryExtension}";
 
   z3LibraryDir = "${z3-solver}/${python.sitePackages}/z3/lib";
+
+  unicornLayout = import ./unicornlib-layout.nix lib angrSrc;
 in
 rec {
 
@@ -102,10 +104,16 @@ rec {
 
   # ----------------------------------------------------------- unicornlib.so --
   #
+  # angr builds it with make or, since angr/angr#7958, with CMake;
+  # unicornlib-layout.nix says which from the tree. Either way it runs here on
+  # its own against the pyvex-native store path, and python.nix copies the
+  # result into the package.
+  unicornlib = if unicornLayout == "make" then unicornlibMake else unicornlibCMake;
+
   # angr/setup.py runs `make` in native/unicornlib with PYVEX_INCLUDE_PATH and
   # PYVEX_LIB_PATH pointing at the installed pyvex package. Here the same make
   # runs on its own against the pyvex-native store path.
-  unicornlib = pkgs.stdenv.mkDerivation {
+  unicornlibMake = pkgs.stdenv.mkDerivation {
     pname = "angr-unicornlib";
     version = angrVersion;
 
@@ -125,6 +133,64 @@ rec {
     postBuild = lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
       patchelf --set-rpath "${pyvex-native}/lib" unicornlib.so
     '';
+
+    installPhase = ''
+      runHook preInstall
+      mkdir -p $out/lib
+      cp ${unicornLibrary} $out/lib/
+      runHook postInstall
+    '';
+
+    passthru.libraryFile = unicornLibrary;
+  };
+
+  # The CMake project in native/unicornlib. Under "cmake-setup" setup.py passes
+  # the pyvex paths as cache variables, so they are passed here the same way.
+  # Under "scikit-build" CMakeLists.txt imports pyvex with the building
+  # interpreter and takes <package>/lib and <package>/include; pyvex-native has
+  # that same lib/ and include/ layout, so the import is replaced by its store
+  # path, and the patch fails if the import it replaces is gone.
+  #
+  # CMake writes no install RPATH here (install(FILES) copies the build-tree
+  # file), so the build RPATH is set to pyvex-native and the library is taken
+  # from the build tree.
+  unicornlibCMake = pkgs.stdenv.mkDerivation {
+    pname = "angr-unicornlib";
+    version = angrVersion;
+
+    src = subtree angrSrc "angr-unicornlib-src" [ "native/unicornlib" ];
+    sourceRoot = "angr-unicornlib-src/native/unicornlib";
+
+    nativeBuildInputs = [
+      pkgs.cmake
+      pkgs.ninja
+      python
+    ];
+    buildInputs = [ pyvex-native ];
+
+    postPatch = lib.optionalString (unicornLayout == "scikit-build") ''
+      python3 - <<'PATCH'
+      import pathlib
+
+      f = pathlib.Path("CMakeLists.txt")
+      s = f.read_text()
+      start = s.index("execute_process(\n")
+      end = s.index("\n)\n", start) + 3
+      block = s[start:end]
+      assert "import pathlib, pyvex;" in block and "OUTPUT_VARIABLE PYVEX_DIR" in block, "angr's unicornlib no longer finds pyvex by importing it"
+      s = s[:start] + 'set(PYVEX_DIR "${pyvex-native}")\n' + s[end:]
+      f.write_text(s)
+      PATCH
+    '';
+
+    cmakeFlags = [
+      "-DCMAKE_SKIP_BUILD_RPATH=OFF"
+      "-DCMAKE_BUILD_RPATH=${pyvex-native}/lib"
+    ]
+    ++ lib.optionals (unicornLayout == "cmake-setup") [
+      "-DPYVEX_INCLUDE_PATH=${pyvex-native}/include"
+      "-DPYVEX_LIB_PATH=${pyvex-native}/lib"
+    ];
 
     installPhase = ''
       runHook preInstall

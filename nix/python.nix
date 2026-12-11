@@ -52,6 +52,75 @@ let
     builtins.any (dep: builtins.match "claripy([^A-Za-z0-9_.-].*)?" dep != null) (
       pyproject.project.dependencies or [ ]
     );
+
+  # How the angr tree builds unicornlib; native.nix asks the same question.
+  unicornLayout = import ./unicornlib-layout.nix lib sources.angr;
+
+  # Inserted into angr's postPatch script just before pyproject.toml is
+  # written back.
+  unicornPyprojectPatch = {
+    make = "";
+
+    # setup.py ran CMake from the `cmake` PyPI package, which is a build
+    # requirement only for that.
+    cmake-setup = ''
+      head = s.index('requires = [')
+      tail = s.index('\n]', head)
+      block, n = re.subn(r'\n\s*"cmake[^"]*",', "", s[head:tail])
+      assert n == 1, "angr's cmake build requirement moved"
+      s = s[:head] + block + s[tail:]
+    '';
+
+    # scikit-build-core is the build backend and runs the CMake project in
+    # native/unicornlib. That library is prebuilt, so build with setuptools'
+    # own backend, which scikit-build-core's setuptools backend wraps, and drop
+    # the requirement. Its "[setuptools]" extra put a `]` inside the requires
+    # list, which cut short the requires edits above, so they run again here
+    # over the whole list.
+    scikit-build = ''
+      backend = 'build-backend = "scikit_build_core.setuptools.build_meta"\n'
+      assert backend in s, "angr's scikit-build-core build backend moved"
+      s = s.replace(backend, 'build-backend = "setuptools.build_meta"\n')
+      assert 'cmake.source-dir = "native/unicornlib"' in s, "angr's scikit-build source directory moved"
+      head = s.index('requires = [')
+      tail = s.index('\n]', head)
+      block, n = re.subn(r'\n\s*"scikit-build-core[^"]*",', "", s[head:tail])
+      assert n == 1, "angr's scikit-build-core build requirement moved"
+      block = re.sub(r'\n\s*"setuptools-rust[^"]*",', "", block)
+      block = re.sub(r'\n\s*"pyvex[^"]*",', "", block)
+      block = re.sub(r'\n\s*"z3-solver[^"]*",', "", block)
+      s = s[:head] + block + s[tail:]
+    '';
+  };
+
+  # Inserted into angr's postPatch script just before setup.py is written back.
+  unicornSetupPatch = {
+    make = ''
+      # The unicorn glue and the Rust extension are already built. Replace the
+      # step that builds them with a copy from their store paths, and keep the
+      # original body under another name so this patch fails loudly if upstream
+      # rewrites it.
+      fn = 'def build_unicornlib():\n'
+      assert fn in s, "angr's build_unicornlib moved"
+      new = 'def build_unicornlib():\n    shutil.copy(os.environ["ANGR_UNICORNLIB"], "angr/" + library_file)\n    shutil.copy(os.environ["ANGR_RUSTYLIB"], "angr/rustylib.abi3.so")\n\n\ndef _upstream_build_unicornlib():\n'
+      s = s.replace(fn, new, 1)
+    '';
+
+    # The same, for the setup.py that ran CMake; it has no `library_file`.
+    cmake-setup = ''
+      fn = 'def build_unicornlib():\n'
+      assert fn in s, "angr's build_unicornlib moved"
+      new = 'def build_unicornlib():\n    shutil.copy(os.environ["ANGR_UNICORNLIB"], "angr/${natives.unicornlib.libraryFile}")\n    shutil.copy(os.environ["ANGR_RUSTYLIB"], "angr/rustylib.abi3.so")\n\n\ndef _upstream_build_unicornlib():\n'
+      s = s.replace(fn, new, 1)
+    '';
+
+    # Nothing in setup.py builds unicornlib any more; postPatch copies both
+    # libraries in after this script. A setup.py that starts building it again
+    # fails here.
+    scikit-build = ''
+      assert "unicornlib" not in s, "angr's setup.py builds unicornlib again"
+    '';
+  };
 in
 self: super: {
 
@@ -371,7 +440,7 @@ self: super: {
       # angr.protos.cfg_pb2 import check below is what verifies that.
       s = s.replace('"grpcio-tools~=1.80.0",', '"grpcio-tools",')
       s = s.replace('"protobuf>=6.31.1,<7",', '"protobuf",')
-      toml.write_text(s)
+      ${unicornPyprojectPatch.${unicornLayout}}toml.write_text(s)
 
       setup = pathlib.Path("setup.py")
       s = setup.read_text()
@@ -396,16 +465,14 @@ self: super: {
           assert reg in s, "angr's cmdclass no longer registers build_rust"
           s = s.replace(reg, "")
 
-      # The unicorn glue and the Rust extension are already built. Replace the
-      # step that builds them with a copy from their store paths, and keep the
-      # original body under another name so this patch fails loudly if upstream
-      # rewrites it.
-      fn = 'def build_unicornlib():\n'
-      assert fn in s, "angr's build_unicornlib moved"
-      new = 'def build_unicornlib():\n    shutil.copy(os.environ["ANGR_UNICORNLIB"], "angr/" + library_file)\n    shutil.copy(os.environ["ANGR_RUSTYLIB"], "angr/rustylib.abi3.so")\n\n\ndef _upstream_build_unicornlib():\n'
-      s = s.replace(fn, new, 1)
-      setup.write_text(s)
+      ${unicornSetupPatch.${unicornLayout}}setup.write_text(s)
       PATCH
+    ''
+    # With no build step left in setup.py, the prebuilt libraries go straight
+    # into the package directory, where package-data picks them up.
+    + lib.optionalString (unicornLayout == "scikit-build") ''
+      cp "$ANGR_UNICORNLIB" angr/${natives.unicornlib.libraryFile}
+      cp "$ANGR_RUSTYLIB" angr/rustylib.abi3.so
     '';
 
     ANGR_UNICORNLIB = "${natives.unicornlib}/lib/${natives.unicornlib.libraryFile}";
