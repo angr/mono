@@ -155,6 +155,8 @@ class PhoenixStructurer(StructurerBase):
 
         # loop head address -> successor address of each refined loop that has not been structured yet
         self._committed_loop_successors: dict[int, int] = {}
+        # The version of the region graph at which every cyclic schema failed. None if no failure is recorded.
+        self._cyclic_match_failed_version: int | None = None
 
         # in reimplementing the core phoenix algorithm from the phoenix decompiler paper, two types of changes were
         # made to the algorithm:
@@ -368,6 +370,14 @@ class PhoenixStructurer(StructurerBase):
         )
 
     def _analyze_cyclic(self) -> bool:
+        mgr = self._region.manager
+        # We skip the cyclic schemas until the region graph is updated after every cyclic schema failed
+        should_skip = self._cyclic_match_failed_version == mgr.version
+        if should_skip and not self.is_debug:
+            return False
+        self.perf_counters["phoenix_analyze_cyclic_attempts"] += 1
+        version = mgr.version
+
         any_matches = False
         loop_heads = list(self._graph_helper.loop_heads())
 
@@ -384,6 +394,8 @@ class PhoenixStructurer(StructurerBase):
             any_matches |= matched
             if matched:
                 self._assert_graph_ok(self._region.graph, "Removed incorrect edges")
+        assert not (should_skip and any_matches), "A cyclic schema matched on a region graph that was not updated"
+        self._cyclic_match_failed_version = version if not any_matches and mgr.version == version else None
         return any_matches
 
     def _match_cyclic_schemas(self, node, head, graph, full_graph) -> bool:
@@ -1314,6 +1326,7 @@ class PhoenixStructurer(StructurerBase):
             self.dowhile_known_tail_nodes.add(continue_node)
         if successor is not None and any(dst is successor for _, dst in outgoing_edges):
             self._committed_loop_successors[loop_head.addr] = successor.addr
+            self._cyclic_match_failed_version = None
 
         return bool(outgoing_edges or len(continue_edges) > 1), False
 
@@ -1341,10 +1354,9 @@ class PhoenixStructurer(StructurerBase):
         # determine the loop body: all nodes that have paths going to loop_head
         # networkx.has_path(graph, node, loop_head) is too expensive though.
         loop_body = {loop_head}
-        inverted_graph = graph.reverse_view()
-        inverted_loophead_descendants = set(networkx.descendants(inverted_graph, loop_head))
+        loop_head_ancestors = networkx.ancestors(graph, loop_head)
         for node in networkx.descendants(fullgraph, loop_head):
-            if node in graph and node in inverted_loophead_descendants:
+            if node in loop_head_ancestors:
                 loop_body.add(node)
 
         # the loop body cannot contain other loop heads (the loops are not nested then). compare by address: loop_heads
@@ -2211,8 +2223,6 @@ class PhoenixStructurer(StructurerBase):
                 return False
             # update node_a
             node_a = next(iter(nn for nn in graph.nodes if nn.addr == target))
-            # graph is changed; update the graph helper cache
-            self._graph_helper.reset()
 
         better_node_a = node_a
         if isinstance(node_a, SequenceNode) and is_empty_or_label_only_node(node_a.nodes[0]) and len(node_a.nodes) == 2:
@@ -2376,9 +2386,6 @@ class PhoenixStructurer(StructurerBase):
                 return False
             # update node
             node = next(iter(nn for nn in graph.nodes if nn.addr == jump_table.addr))
-            # _unpack_incompleteswitchcasenode_overlay() unpacks a bunch of nodes.
-            # Reset the cache so it's rebuilt from the current graph.
-            self._graph_helper.reset()
 
         case_and_entry_addrs = self._find_case_and_entry_addrs(node, graph, cmp_lb, jump_table)
 
@@ -4517,6 +4524,9 @@ class PhoenixStructurer(StructurerBase):
             region.add_edge(incscnode.head, case_node)
             if non_case_succs:
                 region.add_edge(case_node, non_case_succs[0])
+        # The case nodes are new graph nodes, and the head of the unpacked node takes the place of the unpacked node
+        self._graph_helper.reset()
+        self._graph_helper.replace_node(incscnode, incscnode.head)
         return True
 
     @staticmethod

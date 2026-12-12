@@ -3,9 +3,9 @@
   "components": {
     "angr": {
       "upstream": "https://github.com/angr/angr",
-      "commit": "ad2ac5958343216c0b03564c1d0ca432b4909a2c",
-      "committed_at": "2026-12-10T13:27:55-07:00",
-      "subject": "Fixes for pyvex buffer api migration (#7963)",
+      "commit": "6fb03f14eee5692a6531a6c44e58b4aea43ca6dd",
+      "committed_at": "2026-12-11T13:58:51-07:00",
+      "subject": "Decompiler: Raise the young generation threshold of the garbage collector during decompilation. (#7969)",
       "excluded": [],
       "sibling_sources_repointed_at_workspace": [
         "archinfo",
@@ -52,9 +52,9 @@
     },
     "archinfo": {
       "upstream": "https://github.com/angr/archinfo",
-      "commit": "55c707359ca31c071d9c54fcfa43be390ec5a585",
-      "committed_at": "2026-12-08T09:50:53-07:00",
-      "subject": "ArchMIPSN32: Register the architecture. (#399)",
+      "commit": "62a464d9864aa5be8c5cf29cb1c041a3cc499c8a",
+      "committed_at": "2026-12-11T09:57:04-07:00",
+      "subject": "Fixes for pyvex nanobind (#401)",
       "excluded": [],
       "sibling_sources_repointed_at_workspace": []
     },
@@ -103,9 +103,9 @@
     },
     "pyvex": {
       "upstream": "https://github.com/angr/pyvex",
-      "commit": "6faf6c80d304fa324d03397de926d6323fd5b323",
-      "committed_at": "2026-12-10T13:27:49-07:00",
-      "subject": "Lift from any object supporting the buffer protocol (#618)",
+      "commit": "772960cbbad2422e8d71c82bf66dbfbd721234a5",
+      "committed_at": "2026-12-11T09:57:19-07:00",
+      "subject": "Reimplement C bindings with nanobind (#619)",
       "excluded": [
         ".gitmodules"
       ],
@@ -123,7 +123,7 @@
       "sibling_sources_repointed_at_workspace": []
     }
   },
-  "imported_at": "2026-12-11T11:51:41+00:00",
+  "imported_at": "2026-12-12T11:52:00+00:00",
   "fixtures": {
     "binaries": {
       "upstream": "https://github.com/angr/binaries",
