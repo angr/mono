@@ -34,6 +34,7 @@ from angr.calling_conventions import (
     SimRegArg,
     SimStackArg,
 )
+from angr.codenode import BlockNode
 from angr.errors import AngrRuntimeError
 from angr.sim_type import (
     SimTypeBottom,
@@ -296,6 +297,31 @@ class TestCallingConventionAnalysis(unittest.TestCase):
         assert len(prototype.args) == 1
         assert cc.arg_locs(prototype)[0] == SimStackArg(4, 4)
 
+    def test_x86_ecx_reloaded_after_a_call_is_an_argument(self):
+        # sub_10062440 spills ecx to [ebp-4], calls sub_100627d0, reloads ecx from [ebp-4] and passes it to the
+        # fastcall function sub_1005f370, so ecx is an argument of sub_10062440
+        binary_path = os.path.join(
+            test_location, "i386", "windows", "53575875777863a69a573be858e75ceea834ea54c844bb528128a4ad16879d45"
+        )
+        proj, _ = load_project_with_scoped_cfg(binary_path, 0x10062440, window=0x20)
+
+        func = proj.kb.functions[0x10062440]
+        assert func.calling_convention is not None and func.prototype is not None
+        assert SimRegArg("ecx", 4) in func.calling_convention.arg_locs(func.prototype)
+
+    def test_x86_pop_from_slot_under_a_wider_store_is_not_ecx(self):
+        # sub_723ba0 reserves a double's stack argument with `push ecx; push ecx`, overwrites both slots with
+        # `movsd qword ptr [esp], xmm0`, and cleans up after the call with `pop ecx; pop ecx`, which does not read back
+        # ecx's entry value
+        binary_path = os.path.join(
+            test_location, "i386", "windows", "a71a3c3b922705cb5e2d8aa9c74f5c73c47fb27f10b1327eb2bb054d99a14397"
+        )
+        proj, _ = load_project_with_scoped_cfg(binary_path, 0x723BA0)
+
+        func = proj.kb.functions[0x723BA0]
+        assert func.calling_convention is not None and func.prototype is not None
+        assert SimRegArg("ecx", 4) not in func.calling_convention.arg_locs(func.prototype)
+
     def test_callsite_inference_amd64(self):
         # Calling convention analysis should be able to determine calling convention of a library function by
         # analyzing its callsites.
@@ -512,6 +538,80 @@ class TestCallingConventionAnalysis(unittest.TestCase):
         assert cc.cc is not None
         assert cc.prototype is not None
         assert len(cc.prototype.args) == 6
+
+    def test_simprocedure_declaration_respects_import_library(self):
+        binary_path = os.path.join(
+            test_location,
+            "x86_64",
+            "windows",
+            "10c073e1a9a94b1589e7d39acb11c3273ce8c9b66cb5379277a78394e91368fd",
+        )
+        proj = angr.Project(binary_path, auto_load_libs=False)
+        cfg = proj.analyses.CFGFast(normalize=True)
+
+        for name in ("fgetpos", "fsetpos"):
+            function = cfg.kb.functions[name]
+            hooker = proj.hooked_by(function.addr)
+            assert hooker is not None
+            assert hooker.is_stub
+            binary_name = function.binary_name
+            assert isinstance(binary_name, str)
+            assert hooker.library_name == binary_name == "msvcrt.dll"
+
+            cca = proj.analyses.CallingConvention(function, cfg=cfg.model, analyze_callsites=True)
+            assert cca.prototype is not None
+            assert cca.prototype_libname is None or any(
+                library.name == cca.prototype_libname for library in angr.SIM_LIBRARIES[binary_name]
+            )
+            assert "fpos_t" not in repr(cca.prototype)
+
+        compatible_fallbacks = {
+            "fclose": "(struct FILE*) -> int (32 bits)",
+            "fflush": "(struct FILE*) -> int (32 bits)",
+            "fgetc": "(struct FILE*) -> int (32 bits)",
+            "fread": "(void*, size_t, size_t, struct FILE*) -> size_t",
+        }
+        for name, expected_prototype in compatible_fallbacks.items():
+            hooker = proj.hooked_by(cfg.kb.functions[name].addr)
+            assert hooker is not None
+            assert not hooker.is_stub
+            cca = proj.analyses.CallingConvention(cfg.kb.functions[name], cfg=cfg.model, analyze_callsites=True)
+            assert repr(cca.prototype) == expected_prototype
+            assert cca.prototype_libname == "libc.so.0"
+
+    def test_simprocedure_declaration_without_import_library(self):
+        binary_path = os.path.join(test_location, "x86_64", "test.o")
+        proj = angr.Project(binary_path, auto_load_libs=False)
+        cfg = proj.analyses.CFGFast(normalize=True)
+        function = cfg.kb.functions["strcmp"]
+        hooker = proj.hooked_by(function.addr)
+        assert hooker is not None
+
+        # Model a generic hook with no supplying library while retaining a real callsite from the fixture.
+        function.prototype = None
+        function.prototype_libname = None
+        function.calling_convention = None
+        hooker.library_name = None
+        hooker.prototype = None
+        hooker.cc = None
+        hooker.guessed_prototype = True
+
+        cca = proj.analyses.CallingConvention(function, cfg=cfg.model)
+        assert cca.prototype is not None
+        assert cca.prototype_libname is not None
+        assert len(cca.prototype.args) == 2
+
+    def test_simprocedure_compatible_cross_library_declaration(self):
+        binary_path = os.path.join(test_location, "x86_64", "windows", "cancel.sys")
+        proj = angr.Project(binary_path, auto_load_libs=False)
+        cfg = proj.analyses.CFGFast(normalize=True)
+        function = cfg.kb.functions["RtlInitUnicodeString"]
+        assert function.binary_name == "ntoskrnl.exe"
+
+        cca = proj.analyses.CallingConvention(function, cfg=cfg.model, analyze_callsites=True)
+        assert cca.prototype is not None
+        assert cca.prototype_libname == "ntdll.dll"
+        assert "UNICODE_STRING" in repr(cca.prototype)
 
     @cca_mode("fast,variables")
     def test_cdecl_nonconsecutive_stack_args(self, *, mode):
@@ -981,6 +1081,96 @@ class TestCallingConventionAnalysis(unittest.TestCase):
             thunk = proj.kb.functions[addr]
             assert type(thunk.calling_convention) is SimCCStdcall
             assert thunk.prototype is not None and len(thunk.prototype.args) == arg_count
+
+    def test_ret_site_outside_the_local_graph(self):
+        # Two functions whose tails overlap share the ret instruction: the block holding it belongs to
+        # the other function, so the transition into it leaves this one. Function.normalize() splits
+        # our block at that boundary and moves its return-site flag onto the shared block, which the
+        # local transition graph does not contain. Guessing the return type must survive that.
+        binary_path = os.path.join(test_location, "x86_64", "fauxware")
+        proj = angr.Project(binary_path, auto_load_libs=False)
+        cfg = proj.analyses.CFGFast(normalize=True)
+        func = cfg.functions[0x4007E0]  # __libc_csu_init
+        ret_block = func.ret_sites[0]
+        assert ret_block in func.graph
+
+        insn_addrs = proj.factory.block(ret_block.addr, size=ret_block.size).instruction_addrs
+        shared = BlockNode(insn_addrs[-1], ret_block.addr + ret_block.size - insn_addrs[-1])
+        entered_from = BlockNode(insn_addrs[-2], insn_addrs[-1] - insn_addrs[-2])
+        func.transit_to(entered_from, shared, outside=True, ins_addr=entered_from.addr)
+        func.normalize()
+        assert func.ret_sites == [shared]
+        assert shared not in func.graph
+
+        cca = proj.analyses.CallingConvention(func, cfg=cfg.model, analyze_callsites=False, collect_facts=True)
+        assert cca.prototype is not None
+
+    def test_callsite_args_exclude_indirect_call_target_register(self):
+        # each call jumps through the argument register after its last argument
+        cases = [
+            # BZ2_decompress: (strm->bzalloc)(strm->opaque, n, 1) through rcx
+            (
+                os.path.join(test_location, "x86_64", "decompiler", "decbench_bzip2_O2_noinline"),
+                0x40AE60,
+                [(0x40B133, 0x40B14E), (0x40C83E, 0x40C855)],
+                ["rdi", "rsi", "rdx"],
+            ),
+            # a three-argument call through r9 on Windows x64
+            (
+                os.path.join(
+                    test_location,
+                    "x86_64",
+                    "windows",
+                    "2ac79168ca17bfdbf70b591dc681114afc29f09aba0df978c3a7db6ed69a3b59",
+                ),
+                0x180011F4C,
+                [(0x180011F9F, 0x180011FA8)],
+                ["rcx", "rdx", "r8"],
+            ),
+        ]
+        for binary_path, caller_addr, callsites, expected_regs in cases:
+            proj, _ = load_project_with_scoped_cfg(binary_path, caller_addr, run_ccc=False)
+            for block_addr, call_insn_addr in callsites:
+                cca = proj.analyses.CallingConvention(
+                    None,
+                    analyze_callsites=True,
+                    caller_func_addr=caller_addr,
+                    callsite_block_addr=block_addr,
+                    callsite_insn_addr=call_insn_addr,
+                )
+                assert cca.cc is not None and cca.prototype is not None
+                assert _reg_names(cca.cc.arg_locs(cca.prototype)) == expected_regs, hex(call_insn_addr)
+
+    def test_callsite_args_after_indirect_call_target_register_are_kept(self):
+        # blx r1 after setting r0, the 64-bit pair r2:r3 and stack arguments: r1 is the register ARM skips before a
+        # 64-bit argument, and the compiler keeps the call target there
+        binary_path = os.path.join(test_location, "armel", "btrfs.ko")
+        proj, _ = load_project_with_scoped_cfg(binary_path, 0x457964, run_ccc=False)
+        cca = proj.analyses.CallingConvention(
+            None,
+            analyze_callsites=True,
+            caller_func_addr=0x457964,
+            callsite_block_addr=0x457A58,
+            callsite_insn_addr=0x457A74,
+        )
+        assert cca.cc is not None and cca.prototype is not None
+        locs = cca.cc.arg_locs(cca.prototype)
+        assert {"r0", "r2", "r3"} <= {loc.reg_name for loc in locs if isinstance(loc, SimRegArg)}
+        assert any(isinstance(loc, SimStackArg) for loc in locs)
+
+    def test_call_target_reg_on_riscv(self):
+        # the RISC-V lifter writes the target of c.jalr a5 (at 0x409406) to pc and jumps through pc
+        binary_path = os.path.join(test_location, "riscv", "borgbackup2-chunker.cpython-312-riscv64-linux-gnu.so")
+        proj, _ = load_project_with_scoped_cfg(binary_path, 0x4093E0, run_ccc=False)
+        cca = proj.analyses.CallingConvention(
+            None,
+            analyze_callsites=True,
+            caller_func_addr=0x4093E0,
+            callsite_block_addr=0x4093FE,
+            callsite_insn_addr=0x409406,
+        )
+        block = proj.kb.functions[0x4093E0].get_node(0x4093FE)
+        assert cca._call_target_reg_offset(block) == proj.arch.registers["a5"][0]  # pylint:disable=protected-access
 
     def test_amd64_mixed_int_fp_args_follow_library_prototype(self):
         # int and FP argument registers are separate sequences on SysV amd64; local functions named after libm
