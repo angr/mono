@@ -164,10 +164,14 @@ let
   # and imports against the nanobind pyvex, and CFGFast raises AttributeError
   # on ARM, MIPS and Windows x86, where it registers read-only regions. That
   # is what angr's own CI does with such a tree, so it is said, not refused.
+  # A tree without cfg_fast.py (the few files a recipe test evaluates) is not
+  # judged.
+  angrCfgFast = sources.angr + "/angr/analyses/cfg/cfg_fast.py";
   angrPyvexWarning =
     if
       pyvexLayout == "nanobind"
-      && fileContains (sources.angr + "/angr/analyses/cfg/cfg_fast.py") "pyvex.ffi.from_buffer"
+      && builtins.pathExists angrCfgFast
+      && fileContains angrCfgFast "pyvex.ffi.from_buffer"
     then
       builtins.trace (
         "warning: this angr tree predates angr/angr f13e6b3c and calls pyvex.ffi, which the nanobind pyvex "
