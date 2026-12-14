@@ -3,9 +3,9 @@
   "components": {
     "angr": {
       "upstream": "https://github.com/angr/angr",
-      "commit": "6fb03f14eee5692a6531a6c44e58b4aea43ca6dd",
-      "committed_at": "2026-12-11T13:58:51-07:00",
-      "subject": "Decompiler: Raise the young generation threshold of the garbage collector during decompilation. (#7969)",
+      "commit": "a43f94932dec6f8839d615509a5210ae68f9d5a1",
+      "committed_at": "2026-12-14T01:54:13-07:00",
+      "subject": "Typehoon: Index aliases for small constraint subsets. (#7999)",
       "excluded": [],
       "sibling_sources_repointed_at_workspace": [
         "archinfo",
@@ -123,7 +123,7 @@
       "sibling_sources_repointed_at_workspace": []
     }
   },
-  "imported_at": "2026-12-12T11:52:00+00:00",
+  "imported_at": "2026-12-14T11:52:55+00:00",
   "fixtures": {
     "binaries": {
       "upstream": "https://github.com/angr/binaries",
