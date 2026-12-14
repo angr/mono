@@ -58,7 +58,7 @@ let
 
   # Inserted into angr's postPatch script just before pyproject.toml is
   # written back.
-  unicornPyprojectPatch = {
+  unicornPyprojectPatch = rec {
     make = "";
 
     # setup.py ran CMake from the `cmake` PyPI package, which is a build
@@ -91,6 +91,16 @@ let
       block = re.sub(r'\n\s*"z3-solver[^"]*",', "", block)
       s = s[:head] + block + s[tail:]
     '';
+
+    # The same backend, and nanobind is a build requirement for the CMake
+    # project only; the module is prebuilt in native.nix.
+    nanobind = scikit-build + ''
+      head = s.index('requires = [')
+      tail = s.index('\n]', head)
+      block, n = re.subn(r'\n\s*"nanobind[^"]*",', "", s[head:tail])
+      assert n == 1, "angr's nanobind build requirement moved"
+      s = s[:head] + block + s[tail:]
+    '';
   };
 
   # Inserted into angr's postPatch script just before setup.py is written back.
@@ -120,6 +130,7 @@ let
     scikit-build = ''
       assert "unicornlib" not in s, "angr's setup.py builds unicornlib again"
     '';
+    nanobind = unicornSetupPatch.scikit-build;
   };
 
   # How the pyvex tree binds its C library; native.nix asks the same question.
@@ -599,6 +610,13 @@ self: super: {
     # into the package directory, where package-data picks them up.
     + lib.optionalString (unicornLayout == "scikit-build") ''
       cp "$ANGR_UNICORNLIB" angr/${natives.unicornlib.libraryFile}
+      cp "$ANGR_RUSTYLIB" angr/rustylib.abi3.so
+    ''
+    # The extension module and its stub, as upstream's wheel installs them;
+    # package-data's "unicornlib.*" takes both.
+    + lib.optionalString (unicornLayout == "nanobind") ''
+      cp "$ANGR_UNICORNLIB" angr/${natives.unicornlib.libraryFile}
+      cp ${natives.unicornlib}/lib/${natives.unicornlib.stubFile} angr/${natives.unicornlib.stubFile}
       cp "$ANGR_RUSTYLIB" angr/rustylib.abi3.so
     '';
 

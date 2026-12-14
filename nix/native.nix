@@ -3,6 +3,8 @@
 #   libpyvex.so           pyvex's C library and the vendored libVEX, and
 #                         (nanobind layout) the extension module pyvex._pyvex
 #   unicornlib.so         angr's unicorn engine glue, linked against libpyvex
+#                         (nanobind layout: the extension module
+#                         unicornlib.abi3.so and its stub unicornlib.pyi)
 #   rustylib.abi3.so      angr's Rust extension (clarirs, icicle), linked against libz3
 #   pypcode_native*.so    pypcode's nanobind extension, plus the sleigh compiler
 #
@@ -40,6 +42,7 @@ let
   z3LibraryDir = "${z3-solver}/${python.sitePackages}/z3/lib";
 
   unicornLayout = import ./unicornlib-layout.nix lib angrSrc;
+  pythonWithNanobind = python.withPackages (ps: [ ps.nanobind ]);
   pyvexLayout = import ./pyvex-layout.nix lib pyvexSrc;
 in
 rec {
@@ -172,7 +175,13 @@ rec {
   # unicornlib-layout.nix says which from the tree. Either way it runs here on
   # its own against the pyvex-native store path, and python.nix copies the
   # result into the package.
-  unicornlib = if unicornLayout == "make" then unicornlibMake else unicornlibCMake;
+  unicornlib =
+    if unicornLayout == "make" then
+      unicornlibMake
+    else if unicornLayout == "nanobind" then
+      unicornlibNanobind
+    else
+      unicornlibCMake;
 
   # angr/setup.py runs `make` in native/unicornlib with PYVEX_INCLUDE_PATH and
   # PYVEX_LIB_PATH pointing at the installed pyvex package. Here the same make
@@ -272,6 +281,87 @@ rec {
     '';
 
     passthru.libraryFile = unicornLibrary;
+  };
+
+  # Since angr/angr#7979 the same CMake project builds the Python extension
+  # module angr.unicornlib with nanobind, as a stable-ABI module
+  # (unicornlib.abi3.so), and writes its type stub unicornlib.pyi by importing
+  # the module it just built. Upstream does both with the interpreter
+  # scikit-build-core runs, which has nanobind and pyvex installed. Here:
+  #
+  # - nanobind is nixpkgs' (the one pyvex-native builds with), found by
+  #   CMakeLists.txt's own `python -m nanobind --cmake_dir`.
+  # - The pyvex import that finds <package>/lib and <package>/include is
+  #   replaced by the pyvex-native store path, which has that layout, as for
+  #   "scikit-build".
+  # - The stub step's `import pyvex` is only there to load libpyvex before the
+  #   module is imported. The module's build RPATH names pyvex-native/lib, so
+  #   it loads libpyvex on its own and the step runs without a pyvex package;
+  #   that keeps pyvex's Python sources (and archinfo, which pyvex imports) out
+  #   of this derivation. The patch fails if either line it replaces is gone.
+  #
+  # The module keeps that build RPATH: install(FILES) copies the build-tree
+  # file as it is. At run time `import pyvex` has already loaded a libpyvex
+  # with the same soname, which the loader reuses.
+  unicornlibNanobind = pkgs.stdenv.mkDerivation {
+    pname = "angr-unicornlib";
+    version = angrVersion;
+
+    src = subtree angrSrc "angr-unicornlib-src" [ "native/unicornlib" ];
+    sourceRoot = "angr-unicornlib-src/native/unicornlib";
+
+    nativeBuildInputs = [
+      pkgs.cmake
+      pkgs.ninja
+      pythonWithNanobind
+    ];
+    buildInputs = [
+      python
+      pyvex-native
+    ];
+
+    postPatch = ''
+      python3 - <<'PATCH'
+      import pathlib
+
+      f = pathlib.Path("CMakeLists.txt")
+      s = f.read_text()
+      find = s.index("import pathlib, pyvex;")
+      start = s.rindex("execute_process(\n", 0, find)
+      end = s.index("\n)\n", start) + 3
+      block = s[start:end]
+      assert "OUTPUT_VARIABLE PYVEX_DIR" in block, "angr's unicornlib no longer finds pyvex by importing it"
+      s = s[:start] + 'set(PYVEX_DIR "${pyvex-native}")\n' + s[end:]
+      stub = '"import pyvex; from nanobind.stubgen import main; main()"'
+      assert s.count(stub) == 1, "angr's unicornlib stub step no longer imports pyvex before stubgen"
+      s = s.replace(stub, '"from nanobind.stubgen import main; main()"')
+      f.write_text(s)
+      PATCH
+    '';
+
+    # See unicornlibCMake: CMake compiles by absolute path and assert() keeps
+    # it in __FILE__.
+    preConfigure = ''
+      export NIX_CFLAGS_COMPILE="$NIX_CFLAGS_COMPILE -ffile-prefix-map=$NIX_BUILD_TOP=/build"
+    '';
+
+    cmakeFlags = [
+      "-DCMAKE_SKIP_BUILD_RPATH=OFF"
+      "-DCMAKE_BUILD_RPATH=${pyvex-native}/lib"
+      "-DCMAKE_INSTALL_PREFIX=${placeholder "out"}"
+      "-DPython_EXECUTABLE=${pythonWithNanobind}/bin/python3"
+    ];
+
+    # install() puts the module and the stub in <prefix>/angr; lib/ is where
+    # natives-all and python.nix look.
+    postInstall = ''
+      mkdir -p $out/lib
+      mv $out/angr/unicornlib.abi3.so $out/angr/unicornlib.pyi $out/lib/
+      rmdir $out/angr
+    '';
+
+    passthru.libraryFile = "unicornlib.abi3.so";
+    passthru.stubFile = "unicornlib.pyi";
   };
 
   # ------------------------------------------------------- rustylib.abi3.so --
