@@ -101,6 +101,23 @@ let
         hash = "sha256-RuMs3p+FL/6h/giyPy5ehbNFpnMtdVvP3xzeAtP2h7Y=";
       };
     };
+    "5.5.0.0" = {
+      x86_64-linux = {
+        name = "z3_solver-${version}-py3-none-manylinux_2_27_x86_64.whl";
+        path = "7e/46/fae38234604627a175c91baa0a02bcb4c42786e33102a0f83cd3604e5965";
+        hash = "sha256-/RSoczdIxOWm+KpFirWSdTQ2yX7gkAoXvP1vYYvH0GA=";
+      };
+      aarch64-linux = {
+        name = "z3_solver-${version}-py3-none-manylinux_2_38_aarch64.whl";
+        path = "d0/a2/e73af2bcc8d59f9b6b459e381fb3002d5df83342ceefc26ec24329cd8d90";
+        hash = "sha256-xbjpEo3INaNBq2A1QehDmvLIZD7pCQD3fcN+jt1kQvQ=";
+      };
+      aarch64-darwin = {
+        name = "z3_solver-${version}-py3-none-macosx_13_0_arm64.whl";
+        path = "18/76/018e4426dde0cceb3b88bccd553aed4c5e8bf594e44d8cb37dfaebc39a79";
+        hash = "sha256-6JHToOMfWJnTvu2DRbRWV4fLWdniuyBeyGp3ZnQJbok=";
+      };
+    };
   };
   version = (import ./check-pins.nix lib).select {
     component = "angr";

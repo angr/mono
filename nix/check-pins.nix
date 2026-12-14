@@ -10,6 +10,10 @@ let
       "5.3.3.0"
       "5.4.1.0"
       "5.4.2.0"
+      # Five of standalone claripy's string tests fail here (backend_z3 does not know
+      # Z3_OP_SEQ_CONCAT, and two models come back wrong); the other 328 pass.
+      # Without this entry the flake does not evaluate once angr asks for 5.5.
+      "5.5.0.0"
     ];
   };
   requirementsOf =
