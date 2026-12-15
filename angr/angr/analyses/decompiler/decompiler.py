@@ -14,7 +14,6 @@ from cle import SymbolType
 from angr import ailment
 from angr.analyses.analysis import AnalysesHub, Analysis
 from angr.analyses.cfg import CFGFast
-from angr.analyses.s_propagator import sprop_cache_scope
 from angr.analyses.typehoon.typehoon import Typehoon
 from angr.analyses.typehoon.typevars import TypeVariableManager
 from angr.enums import Flavors
@@ -224,7 +223,7 @@ class Decompiler(Analysis):
         self._flavor = flavor
 
         if cfg is None:
-            cfg = self.func._function_manager._kb.cfgs.get_most_accurate()
+            cfg = self.func._function_manager.kb.cfgs.get_most_accurate()
         self._cfg = cfg.model if isinstance(cfg, CFGFast) else cfg
         self._options = self._parse_options(options) if options else []
         self.options_by_class: defaultdict[str, list[tuple[DecompilationOption, Any]]] = defaultdict(list)
@@ -341,11 +340,6 @@ class Decompiler(Analysis):
         self._force_single_loop_entry = False
         self._recursive_structurer_params = {}
 
-        # cache of reusable AILBlockWalker instances that are shared by all SPropagator instances created during
-        # decompilation. Owned here so all walkers are released when this Decompiler instance is garbage-collected.
-        # SPropagator picks up this cache (see walker_cache_scope).
-        self._sprop_walker_cache: dict = {}
-
         self._codegen_cls = CStructuredCodeGenerator
         self._typehoon_cls = Typehoon
         if self._flavor == Flavors.RUST_FLAVOR:
@@ -444,7 +438,7 @@ class Decompiler(Analysis):
                 resolve_pattern_selection(o.convert(v) if o.convert is not None else v)
 
     def _decompile_with_cache(self):
-        with sprop_cache_scope(self._sprop_walker_cache), large_young_generation():
+        with large_young_generation():
             self._decompile()
 
     def _reuse_cached_decompilation(self, cache, clinic, codegen) -> None:

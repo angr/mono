@@ -3,9 +3,9 @@
   "components": {
     "angr": {
       "upstream": "https://github.com/angr/angr",
-      "commit": "a43f94932dec6f8839d615509a5210ae68f9d5a1",
-      "committed_at": "2026-12-14T01:54:13-07:00",
-      "subject": "Typehoon: Index aliases for small constraint subsets. (#7999)",
+      "commit": "ec8c3529be9a285874fe8b29efa4ecfa4ae51ede",
+      "committed_at": "2026-12-15T04:25:15-07:00",
+      "subject": "ReturnDuplicator: Do not take a call that assigns its result for a simple return. (#8064)",
       "excluded": [],
       "sibling_sources_repointed_at_workspace": [
         "archinfo",
@@ -16,9 +16,9 @@
     },
     "angr-management": {
       "upstream": "https://github.com/angr/angr-management",
-      "commit": "815cf693060cbd9b631527a454d18e3c605ee9c7",
-      "committed_at": "2026-12-01T18:42:32Z",
-      "subject": "Update version to 10.0.9.dev0 [ci skip]",
+      "commit": "a8ea790b77b344f81ec12a6eab046ae284ede42f",
+      "committed_at": "2026-12-14T13:37:00-07:00",
+      "subject": "[pre-commit.ci] pre-commit autoupdate (#1764)",
       "excluded": [
         "angrmanagement/resources/flirt_signatures",
         "angrmanagement/resources/library_docs"
@@ -52,9 +52,9 @@
     },
     "archinfo": {
       "upstream": "https://github.com/angr/archinfo",
-      "commit": "62a464d9864aa5be8c5cf29cb1c041a3cc499c8a",
-      "committed_at": "2026-12-11T09:57:04-07:00",
-      "subject": "Fixes for pyvex nanobind (#401)",
+      "commit": "9757179cec0518f920c722d2152b1226a8538a79",
+      "committed_at": "2026-12-15T03:36:05-07:00",
+      "subject": "RISC-V, s390x: Fix ret_offset. (#403)",
       "excluded": [],
       "sibling_sources_repointed_at_workspace": []
     },
@@ -68,9 +68,9 @@
     },
     "cle": {
       "upstream": "https://github.com/angr/cle",
-      "commit": "7ed577e1fa8f485977dfc4772da83dcd423e4784",
-      "committed_at": "2026-12-09T12:35:46-07:00",
-      "subject": "MetaELF: Catch ELF errors during _get_relro. (#898)",
+      "commit": "30e3960072a3ebb2738243e976d72bcf5e2516c2",
+      "committed_at": "2026-12-14T13:36:23-07:00",
+      "subject": "[pre-commit.ci] pre-commit autoupdate (#900)",
       "excluded": [],
       "sibling_sources_repointed_at_workspace": [
         "archinfo",
@@ -87,25 +87,25 @@
     },
     "pypcode": {
       "upstream": "https://github.com/angr/pypcode",
-      "commit": "c43e8d3c5cdbfc03b63ac27af84b49931442dbb1",
-      "committed_at": "2026-12-10T15:40:05-07:00",
+      "commit": "8d0ce3b2758505c2d0fe882c7fc28fcffa808293",
+      "committed_at": "2026-12-14T14:29:12-08:00",
       "subject": "[pre-commit.ci] pre-commit autoupdate",
       "excluded": [],
       "sibling_sources_repointed_at_workspace": []
     },
     "pysoot": {
       "upstream": "https://github.com/angr/pysoot",
-      "commit": "60228bc7dd9c5d7639420d46da633452d5b81b9d",
-      "committed_at": "2026-11-23T11:25:46-07:00",
-      "subject": "[pre-commit.ci] pre-commit autoupdate (#70)",
+      "commit": "4da68bd7aab63fd98149ca857b81c1294c464d98",
+      "committed_at": "2026-12-14T13:36:30-07:00",
+      "subject": "[pre-commit.ci] pre-commit autoupdate (#71)",
       "excluded": [],
       "sibling_sources_repointed_at_workspace": []
     },
     "pyvex": {
       "upstream": "https://github.com/angr/pyvex",
-      "commit": "772960cbbad2422e8d71c82bf66dbfbd721234a5",
-      "committed_at": "2026-12-11T09:57:19-07:00",
-      "subject": "Reimplement C bindings with nanobind (#619)",
+      "commit": "1fb1cb208fb8165bab9f700014691e9f4304bc2a",
+      "committed_at": "2026-12-14T13:36:25-07:00",
+      "subject": "[pre-commit.ci] pre-commit autoupdate (#620)",
       "excluded": [
         ".gitmodules"
       ],
@@ -123,13 +123,13 @@
       "sibling_sources_repointed_at_workspace": []
     }
   },
-  "imported_at": "2026-12-14T11:52:55+00:00",
+  "imported_at": "2026-12-15T11:57:41+00:00",
   "fixtures": {
     "binaries": {
       "upstream": "https://github.com/angr/binaries",
-      "commit": "f31965544373c0ed4e8a7d12223fceeb1bd14c2e",
-      "committed_at": "2026-12-04T23:01:15-07:00",
-      "subject": "x86_64: add computed-goto label table binaries. (#281)",
+      "commit": "98ee7b0f6bee9b00037aa88d462ad8f85da0d019",
+      "committed_at": "2026-12-15T10:35:18Z",
+      "subject": "x86_64: Add the inlined_strcmp_stack_buffer.sys binary.",
       "excluded": [],
       "sibling_sources_repointed_at_workspace": []
     }
