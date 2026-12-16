@@ -44,6 +44,7 @@ from angr.errors import (
 )
 from angr.knowledge_plugins.cfg import CFGENode, CFGModel, CFGNode, IndirectJump  # pylint:disable=unused-import
 from angr.knowledge_plugins.cfg.spilling_cfg import block_key_to_addr, block_key_to_size, get_block_key
+from angr.knowledge_plugins.functions.function import Function
 from angr.knowledge_plugins.functions.function_manager import FunctionManager
 from angr.procedures.procedure_dict import SIM_PROCEDURES
 from angr.procedures.stubs.UnresolvableJumpTarget import UnresolvableJumpTarget
@@ -1459,6 +1460,13 @@ class CFGBase(Analysis):
                         break
 
                 if self.tag == "CFGFast":
+                    # The new node takes `uses_x87_stack` of the node that we split. When the x87 instructions of the
+                    # node are all after the split point, the new node is marked True although it does not use the
+                    # x87 register stack. Most of these nodes are alignment padding that was lifted together with the
+                    # block after it, and each of them becomes a single-block function that is marked True.
+                    # We do not lift the new node again to get the exact flag. A True flag only makes X87StackModel
+                    # lift the blocks of the function, which gives the same scan result, and lifting each new node
+                    # here would cost more than lifting these few small functions later.
                     new_node = CFGNode(
                         n.addr,
                         new_size,
@@ -1467,6 +1475,7 @@ class CFGBase(Analysis):
                         block_id=n.block_id,
                         instruction_addrs=instruction_addrs,
                         thumb=n.thumb,
+                        uses_x87_stack=n.uses_x87_stack,
                     )
                 elif self.tag == "CFGEmulated":
                     new_node = CFGENode(
@@ -1799,6 +1808,7 @@ class CFGBase(Analysis):
                 kf_meta = tmp_functions.get_by_addr(func_addr, meta_only=True)
                 func.is_plt = kf_meta.is_plt
                 func.info = kf_meta.info.copy(func)
+                self._clear_function_x87_info(func)
                 if kf_meta.returning:
                     func.returning = True
             blockaddr_to_funcaddr[func_addr] = func_addr
@@ -1904,9 +1914,36 @@ class CFGBase(Analysis):
             del self.kb.functions[addr]
 
         # Update CFGNode.function_address
+        tracks_x87 = "ftop" in self.project.arch.registers
+        x87_funcs: dict[int, bool] = {}
         for node in self._nodes.values():
             if node.addr in blockaddr_to_funcaddr:
-                node.function_address = blockaddr_to_funcaddr[node.addr]
+                func_addr = blockaddr_to_funcaddr[node.addr]
+                node.function_address = func_addr
+                if tracks_x87:
+                    x87_funcs[func_addr] = x87_funcs.get(func_addr, False) or node.uses_x87_stack is not False
+        for func_addr, uses_x87_stack in x87_funcs.items():
+            if self.kb.functions.contains_addr(func_addr):
+                self.kb.functions.get_by_addr(func_addr).info["uses_x87_stack"] = uses_x87_stack
+
+    @staticmethod
+    def _clear_function_x87_info(func: Function) -> None:
+        func.info.pop("uses_x87_stack", None)
+        func.info.pop("x87_ret_ftops", None)
+
+    def _function_add_x87_node(self, func_addr: int, cfg_node: CFGNode) -> None:
+        """
+        Update `uses_x87_stack` in the info of a function with a node of the function. It is True when a block of the
+        function reads or updates the x87 register stack, or when we do not know whether a block does.
+        """
+        if "ftop" not in self.project.arch.registers or not self.kb.functions.contains_addr(func_addr):
+            return
+        info = self.kb.functions.get_by_addr(func_addr).info
+        if cfg_node.uses_x87_stack is not False:
+            if info.get("uses_x87_stack") is not True:
+                info["uses_x87_stack"] = True
+        elif "uses_x87_stack" not in info:
+            info["uses_x87_stack"] = False
 
     def _remove_dummy_plt_stubs(self, functions):
         def _is_function_a_plt_stub(arch_, func):
@@ -2388,7 +2425,7 @@ class CFGBase(Analysis):
             if isinstance(addr, SootAddressDescriptor):
                 addr = addr.method
 
-            self.kb.functions._add_node(addr, node, syscall=is_syscall)
+            self.kb.functions.add_node(addr, node, syscall=is_syscall)
             f = self.kb.functions.function(addr=addr)
             assert f is not None
             f_addr = f.addr
@@ -2399,6 +2436,7 @@ class CFGBase(Analysis):
                 kf_meta = known_functions.get_by_addr(addr, meta_only=True)
                 f.is_plt = kf_meta.is_plt
                 f.info = kf_meta.info.copy(f)
+                self._clear_function_x87_info(f)
                 if kf_meta.returning:
                     f.returning = True
                     function_is_returning = True
@@ -2513,7 +2551,7 @@ class CFGBase(Analysis):
                     if minaddr is not None and maxaddr is not None:
                         # are there other function in between?
                         funcaddrs_in_between = list(
-                            known_functions._function_map.irange(minimum=minaddr + 1, maximum=maxaddr - 1)
+                            known_functions.function_map.irange(minimum=minaddr + 1, maximum=maxaddr - 1)
                         )
                         funcs_in_between = [known_functions.get_by_addr(a) for a in funcaddrs_in_between]
                         funcs_in_between = [func for func in funcs_in_between if not func.is_alignment]
@@ -2621,7 +2659,7 @@ class CFGBase(Analysis):
         if src_addr not in src_function.block_addrs_set:
             n = self.model.get_any_node(src_addr, force_fastpath=True)
             node = src_addr if n is None else self._to_snippet(n)
-            self.kb.functions._add_node(src_function.addr, node)
+            self.kb.functions.add_node(src_function.addr, node)
 
         if data is None:
             # it's a single node only
@@ -2632,7 +2670,7 @@ class CFGBase(Analysis):
         if jumpkind == "Ijk_Ret":
             n = self.model.get_any_node(src_addr, force_fastpath=True)
             from_node = src_addr if n is None else self._to_snippet(n)
-            self.kb.functions._add_return_from(src_function.addr, from_node, None)
+            self.kb.functions.add_return_from(src_function.addr, from_node, None)
 
         if dst_node_key is None:
             return
@@ -2690,7 +2728,7 @@ class CFGBase(Analysis):
                 else:
                     returning_snippet = self._to_snippet(cfg_node=n)
 
-            self.kb.functions._add_call_to(
+            self.kb.functions.add_call_to(
                 src_function.addr,
                 src_snippet,
                 dst_addr,
@@ -2702,7 +2740,7 @@ class CFGBase(Analysis):
             )
 
             if returning_snippet is not None:
-                self.kb.functions._add_fakeret_to(
+                self.kb.functions.add_fakeret_to(
                     src_function.addr, src_snippet, returning_snippet, confirmed=True, to_outside=return_to_outside
                 )
 
@@ -2731,7 +2769,7 @@ class CFGBase(Analysis):
                 if blockaddr_to_funcaddr.get(dst_addr) != dst_addr:
                     blockaddr_to_funcaddr.pop(dst_addr, None)
                 self._addr_to_funcaddr(dst_addr, blockaddr_to_funcaddr, known_functions)
-                self.kb.functions._add_outside_transition_to(
+                self.kb.functions.add_outside_transition_to(
                     src_function.addr, src_node, dst_node, to_function_addr=dst_addr
                 )
                 self._tail_calls.add(dst_addr)
@@ -2748,7 +2786,7 @@ class CFGBase(Analysis):
                 # yes it is
                 dst_function_addr = blockaddr_to_funcaddr.get(dst_addr, dst_addr)
 
-                self.kb.functions._add_outside_transition_to(
+                self.kb.functions.add_outside_transition_to(
                     src_function.addr,
                     src_node,
                     dst_node,
@@ -2766,7 +2804,7 @@ class CFGBase(Analysis):
                 if dst_addr not in blockaddr_to_funcaddr:
                     blockaddr_to_funcaddr[dst_addr] = src_funcaddr
 
-                self.kb.functions._add_transition_to(
+                self.kb.functions.add_transition_to(
                     src_function.addr,
                     src_node,
                     dst_node,
@@ -2819,7 +2857,7 @@ class CFGBase(Analysis):
             to_outside = target_funcaddr != src_funcaddr
 
             confirmed = called_function is None or called_function.returning is True
-            self.kb.functions._add_fakeret_to(
+            self.kb.functions.add_fakeret_to(
                 src_function.addr,
                 src_node,
                 dst_node,

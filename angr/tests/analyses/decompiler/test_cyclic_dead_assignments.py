@@ -32,6 +32,22 @@ def _reg(varid: int) -> VirtualVariable:
     return VirtualVariable(varid, varid, 32, VirtualVariableCategory.REGISTER, oident=16)
 
 
+def _tmp(varid: int) -> VirtualVariable:
+    return VirtualVariable(varid, varid, 32, VirtualVariableCategory.TMP, oident=varid)
+
+
+def _tmp_loop_blocks(middle_src=None, exit_stmts: list | None = None) -> dict[tuple[int, int], Block]:
+    # v1 = phi(v0, v3); t2 = v1 & 0x0fffffff | 1; v3 = t2 & 0x0fffffff | 2, where t2 is a temporary
+    blocks = _loop_blocks(exit_stmts if exit_stmts is not None else [Return(None, [], ins_addr=EXIT)])
+    stmts = blocks[(LOOP, 0)].statements
+    stmts[1] = Assignment(None, _tmp(2), middle_src if middle_src is not None else stmts[1].src, ins_addr=LOOP + 4)
+    masked = BinaryOp(None, BinaryOpKind.And, [_tmp(2), Const(None, 0x0FFFFFFF, 32)], False, bits=32)
+    stmts[2] = Assignment(
+        None, _reg(3), BinaryOp(None, BinaryOpKind.Or, [masked, Const(None, 2, 32)], False, bits=32), ins_addr=LOOP + 8
+    )
+    return blocks
+
+
 def _update(dst: int, src: int, flag: int, addr: int) -> Assignment:
     # dst = src & 0x0fffffff | flag, the shape of a FPSCR update that only feeds the next one
     masked = BinaryOp(None, BinaryOpKind.And, [_reg(src), Const(None, 0x0FFFFFFF, 32)], False, bits=32)
@@ -62,7 +78,6 @@ def _cyclic_dead_vvars(
     simplifier = AILSimplifier.__new__(AILSimplifier)
     simplifier.func_graph = graph
     simplifier._dirty_vvar_scan_cache = {}
-    assert model.current_sites is not None
     result = simplifier._find_cyclic_dependent_phis_and_dirty_vvars(model, dead)
     # the Python implementation is the reference
     assert result == simplifier._find_cyclic_dependent_phis_and_dirty_vvars_py(model, dead)
@@ -159,7 +174,7 @@ class TestCyclicDeadAssignments(unittest.TestCase):
     def test_chain_with_an_implicit_use_is_kept(self):
         blocks = _loop_blocks([Return(None, [], ins_addr=EXIT)])
         model = _model(blocks)
-        model.add_vvar_use(2, None, AILCodeLocation(EXIT, 0, 0, EXIT))
+        model.add_implicit_use(2, AILCodeLocation(EXIT, 0, 0, EXIT))
         assert model.implicit_use_ids == {2}
         assert not _cyclic_dead_vvars(blocks, EDGES, model=model)
 
@@ -167,6 +182,24 @@ class TestCyclicDeadAssignments(unittest.TestCase):
         blocks = _loop_blocks([Assignment(None, _reg(4), _reg(2), ins_addr=EXIT), Return(None, [], ins_addr=EXIT)])
         assert not _cyclic_dead_vvars(blocks, EDGES)
         assert _cyclic_dead_vvars(blocks, EDGES, dead={4}) == {1, 2, 3}
+
+    def test_loop_carried_chain_through_a_temporary_is_dead(self):
+        assert _cyclic_dead_vvars(_tmp_loop_blocks(), EDGES) == {1, 2, 3}
+
+    def test_chain_through_a_temporary_read_outside_the_cycle_is_kept(self):
+        blocks = _tmp_loop_blocks(exit_stmts=[Return(None, [_tmp(2)], ins_addr=EXIT)])
+        assert not _cyclic_dead_vvars(blocks, EDGES)
+
+    def test_chain_through_a_temporary_with_an_implicit_use_is_kept(self):
+        blocks = _tmp_loop_blocks()
+        model = _model(blocks)
+        model.add_implicit_use(2, AILCodeLocation(EXIT, 0, 0, EXIT))
+        assert not _cyclic_dead_vvars(blocks, EDGES, model=model)
+
+    def test_chain_through_a_temporary_that_holds_a_call_result_is_kept(self):
+        # the call statement stays for its side effects
+        call = Call(None, Const(None, 0x400100, 32), args=[_reg(1)], bits=32)
+        assert not _cyclic_dead_vvars(_tmp_loop_blocks(middle_src=call), EDGES)
 
     def test_sites_follow_block_edits(self):
         blocks = _loop_blocks([Return(None, [_reg(2)], ins_addr=EXIT)])
@@ -178,12 +211,13 @@ class TestCyclicDeadAssignments(unittest.TestCase):
         model.update_after_block_edits([exit_block])
         assert _cyclic_dead_vvars(blocks, EDGES, model=model) == {1, 2, 3}
 
-    def test_sites_are_dropped_for_an_unknown_block(self):
+    def test_an_unknown_block_is_added(self):
         blocks = _loop_blocks([Return(None, [], ins_addr=EXIT)])
         model = _model(blocks)
-        assert model.current_sites is not None
-        unknown = Block(0x400030, 4, statements=[Return(None, [], ins_addr=0x400030)])
-        assert model.current_sites.with_edited_blocks([unknown]) is None
+        unknown = Block(0x400030, 4, statements=[Return(None, [_reg(99)], ins_addr=0x400030)])
+        sites = model.current_sites.with_edited_blocks([unknown])
+        assert not model.current_sites.has_vvar_uses(99)
+        assert sites.vvar_use_locs(99) == [AILCodeLocation(0x400030, 0, 0)]
 
     def test_cycle_through_a_call_is_kept(self):
         # the call stays as a statement that reads v2

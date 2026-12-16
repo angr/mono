@@ -597,8 +597,6 @@ class Clinic(Analysis, Serializable):
         self._inline_functions = inline_functions or set()
         self._inlined_counts = {} if inlined_counts is None else inlined_counts
         self._inlining_parents = inlining_parents or set()
-        # net x87 stack effect per callee, shared by the IRegisterResolver passes
-        self._x87_callee_deltas: dict[int, int | None] = {}
         # st(0) register offset after each call (by call instruction address), filled by IRegisterResolver
         self._x87_call_st0: dict[int, int] = {}
         # ftop right before each call (by call instruction address), filled by IRegisterResolver
@@ -677,6 +675,11 @@ class Clinic(Analysis, Serializable):
     #
     # Public methods
     #
+
+    @property
+    def ail_manager(self) -> ailment.Manager:
+        """The AIL manager that owns the AIL graphs of this Clinic."""
+        return self._ail_manager
 
     def block(self, addr, size):
         """
@@ -1666,7 +1669,7 @@ class Clinic(Analysis, Serializable):
                         target_func.set_prototype(
                             self.flavor,
                             cc.prototype,
-                            source=PrototypeSource.SIMPROC if cc.proto_from_symbol else PrototypeSource.CCA_LOW,
+                            source=cc.prototype_source,
                         )
                         target_func.prototype_libname = cc.prototype_libname
                     continue
@@ -1685,7 +1688,7 @@ class Clinic(Analysis, Serializable):
                         target_func.set_prototype(
                             self.flavor,
                             cc.prototype,
-                            source=PrototypeSource.SIMPROC if cc.proto_from_symbol else PrototypeSource.CCA_LOW,
+                            source=cc.prototype_source,
                         )
                         target_func.prototype_libname = cc.prototype_libname
                     continue
@@ -2702,6 +2705,7 @@ class Clinic(Analysis, Serializable):
             arg_vvars=arg_vvars,
             avoid_vvar_ids=preserve_vvar_ids,
             remove_dead_assignments=remove_dead_assignments,
+            keep_referenced_arg_copies=self.flavor != Flavors.GO_FLAVOR,
         )
         # cache the simplifier's RDA analysis
         self.reaching_definitions = simp._reaching_definitions
@@ -2927,6 +2931,7 @@ class Clinic(Analysis, Serializable):
             ail_manager=self._ail_manager,
             ssa_tmps=True,
             ssa_stackvars=True,
+            stack_pointer_tracker=self._spt,
             func_args=func_args,
             vvar_id_start=self.vvar_id_start,
             flavor=self.flavor,
@@ -3102,8 +3107,11 @@ class Clinic(Analysis, Serializable):
         Simplify all function call statements.
         """
 
-        # Computing reaching definitions
-        rd = self._compute_reaching_definitions(func_args=func_args) if func_args is not None else None
+        rd = (
+            self._compute_reaching_definitions(func_args=func_args, use_callee_saved_regs_at_return=False)
+            if func_args is not None
+            else None
+        )
 
         stackarg_offset_manager = StackArgOffsetManager(self.project.arch.bits)
         removed_vvar_ids = set()
@@ -3414,10 +3422,15 @@ class Clinic(Analysis, Serializable):
             return
 
         existing_proto = self.function.get_prototype(self.flavor)
+        # the arguments may be declared while the return type is a guess
+        args_declared = existing_proto is not None and self.function.is_prototype_args_groundtruth_for(self.flavor)
 
         variables = self.kb.dec_variables[self.function.addr]
         func_args: list[SimType] = []
         for idx, arg in enumerate(arg_list):
+            if args_declared and existing_proto is not None and idx < len(existing_proto.args):
+                func_args.append(existing_proto.args[idx])
+                continue
             func_arg = None
             arg_ty = variables.get_variable_type(arg)
             if arg_ty is not None and not type_fits_variable(arg_ty, arg, self.project.arch):
@@ -3464,7 +3477,7 @@ class Clinic(Analysis, Serializable):
         # the CC sees two separate int args instead of one double.  Merge adjacent
         # 4-byte int stack args into doubles when they are passed together to
         # callees expecting double parameters.
-        if self.project.arch.name == "X86":
+        if self.project.arch.name == "X86" and not args_declared:
             func_args, arg_list = self._merge_adjacent_stack_args_to_doubles(func_args, arg_list)
 
         returnty = variables.get_variable_type(self.func_ret_var)
@@ -3796,7 +3809,7 @@ class Clinic(Analysis, Serializable):
                     # decompiler's own earlier guess back would freeze it across re-decompilations). A guessed
                     # prototype still contributes its stack-passed FP argument types, whose widths the CC read
                     # reliably from the load size.
-                    if self.function.is_prototype_groundtruth_for(self.flavor) or (
+                    if self.function.is_prototype_args_groundtruth_for(self.flavor) or (
                         isinstance(arg_type, (SimTypeFloat, SimTypeDouble)) and not is_fp_reg_arg
                     ):
                         for tv in vr.var_to_typevars[variable]:
@@ -4614,9 +4627,9 @@ class Clinic(Analysis, Serializable):
         """Check if an ITE's condition derives from a CmpF operation.
 
         CMOV instructions emitted by GCC for floating-point equality checks use
-        bit extractions from CmpF results as the condition.  The X87CmpF peephole
-        optimization can simplify these ITE expressions into CmpEQ, but only if
-        they remain as ITE expressions (not converted to diamond control flow).
+        bit extractions from CmpF results as the condition.  X87StatusWordSimplifier
+        can simplify these ITE expressions into CmpEQ, but only if they remain as
+        ITE expressions (not converted to diamond control flow).
         """
         if tmp_defs is None:
             return False
@@ -5417,7 +5430,6 @@ class Clinic(Analysis, Serializable):
                 self.kb,
                 self.function,
                 ail_graph,
-                callee_deltas=self._x87_callee_deltas,
                 call_st0=self._x87_call_st0,
                 call_ftop=self._x87_call_ftop,
             ).resolve()
@@ -6254,7 +6266,7 @@ class Clinic(Analysis, Serializable):
             if not self.kb.functions.contains_addr(func_addr):
                 continue
             func = self.kb.functions.get_by_addr(func_addr)
-            if func.is_prototype_groundtruth_for(self.flavor):
+            if func.is_prototype_args_groundtruth_for(self.flavor):
                 # already has a "good" prototype; don't overwrite it
                 continue
             func_proto = func.get_prototype(self.flavor)
@@ -6310,15 +6322,19 @@ class Clinic(Analysis, Serializable):
                 ).with_arch(self.project.arch)
                 func.set_prototype(self.flavor, new_type, source=PrototypeSource.CALLSITE_DECOMPILER)
 
-    def _compute_reaching_definitions(self, func_args=None) -> SRDAModel:
+    def _compute_reaching_definitions(
+        self, func_args=None, use_callee_saved_regs_at_return: bool | None = None
+    ) -> SRDAModel:
         # Computing reaching definitions
         # TODO: Refactor this into a method of the upcoming AILFunctionGraph class.
+        if use_callee_saved_regs_at_return is None:
+            use_callee_saved_regs_at_return = not self._register_save_areas_removed
         return SReachingDefinitions(
             self.project,
             subject=self.function,
             func_graph=self._ail_graph,
             func_args=func_args if func_args is not None else self.func_args,
-            use_callee_saved_regs_at_return=not self._register_save_areas_removed,
+            use_callee_saved_regs_at_return=use_callee_saved_regs_at_return,
         ).model
 
     def resolve_peephole_optimizations(self) -> None:

@@ -3,9 +3,9 @@
   "components": {
     "angr": {
       "upstream": "https://github.com/angr/angr",
-      "commit": "ec8c3529be9a285874fe8b29efa4ecfa4ae51ede",
-      "committed_at": "2026-12-15T04:25:15-07:00",
-      "subject": "ReturnDuplicator: Do not take a call that assigns its result for a simple return. (#8064)",
+      "commit": "dd8d23f44bd3e6c9acdadfded8b3ae0c0048c34b",
+      "committed_at": "2026-12-16T01:34:57-07:00",
+      "subject": "Decompiler: Rewrite x87 status word tests in an optimization pass. (#8113)",
       "excluded": [],
       "sibling_sources_repointed_at_workspace": [
         "archinfo",
@@ -103,9 +103,9 @@
     },
     "pyvex": {
       "upstream": "https://github.com/angr/pyvex",
-      "commit": "1fb1cb208fb8165bab9f700014691e9f4304bc2a",
-      "committed_at": "2026-12-14T13:36:25-07:00",
-      "subject": "[pre-commit.ci] pre-commit autoupdate (#620)",
+      "commit": "a524ebe34f7cdbb7e615301e42946638c0147dda",
+      "committed_at": "2026-12-15T21:00:06-07:00",
+      "subject": "analysis: Do not treat floating-point and vector constants as integers. (#623)",
       "excluded": [
         ".gitmodules"
       ],
@@ -123,13 +123,13 @@
       "sibling_sources_repointed_at_workspace": []
     }
   },
-  "imported_at": "2026-12-15T11:57:41+00:00",
+  "imported_at": "2026-12-16T11:58:11+00:00",
   "fixtures": {
     "binaries": {
       "upstream": "https://github.com/angr/binaries",
-      "commit": "98ee7b0f6bee9b00037aa88d462ad8f85da0d019",
-      "committed_at": "2026-12-15T10:35:18Z",
-      "subject": "x86_64: Add the inlined_strcmp_stack_buffer.sys binary.",
+      "commit": "7f6878f0c6fe2c62d07b341c867dc7e919d251ee",
+      "committed_at": "2026-12-16T05:26:07Z",
+      "subject": "x86_64: Add the stack_struct_member_interference binary.",
       "excluded": [],
       "sibling_sources_repointed_at_workspace": []
     }

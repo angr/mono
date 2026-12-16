@@ -268,6 +268,18 @@ class TestTypehoon(unittest.TestCase):
         sol = typehoon.solution[p]
         assert isinstance(sol, Pointer32) and isinstance(sol.basetype, Struct), sol
 
+    def test_pointer_whose_pointee_equals_a_type_constant_stays_a_pointer(self):
+        # *p < 0.5: the equivalence replaces p.load with float64, and p must still be dereferenced afterwards
+        proj = angr.load_shellcode(b"\x90\x90", "AMD64")
+        func_f = TypeVariable(name="F")
+        p = TypeVariable(name="p")
+        pointee = DerivedTypeVariable(p, None, labels=[Load(), HasField(64, 0)])
+        type_constraints = {func_f: {Equivalence(pointee, Float64()), Subtype(Float64(), pointee), Subtype(p, Int64())}}
+        typehoon = proj.analyses.Typehoon(type_constraints, func_f, var_mapping={None: {p}})
+
+        sol = typehoon.solution[p]
+        assert isinstance(sol, Pointer64) and isinstance(sol.basetype, Float64), sol
+
     def test_narrow_integer_plus_constant_is_not_a_pointer_offset(self):
         # node->len + 1 with a 16-bit len, stored where pointers are also stored (a Rust enum returned in rax, issue
         # #7729): the sum shares a class with pointers, but len cannot be a pointer, so its class must not get the
@@ -496,6 +508,26 @@ class TestTypehoon(unittest.TestCase):
 
         sol = typehoon.solution[buf]
         assert isinstance(sol, Array) and isinstance(sol.element, Int8) and sol.count == 1036, sol
+
+    def test_buffer_seen_as_dwords_and_qwords_keeps_its_array(self):
+        # a 160-byte stack buffer is written through a uint32 pointer and passed as a sint64 pointer
+        proj = angr.load_shellcode(b"\x90\x90", "AMD64")
+        func_f = TypeVariable(name="F")
+        buf, p1, p2 = TypeVariable(name="tv_buf"), TypeVariable(name="tv_p1"), TypeVariable(name="tv_p2")
+        type_constraints = {
+            func_f: {
+                Subtype(buf, DerivedTypeVariable(p1, None, labels=[Load(), HasField(MAX_POINTSTO_BITS, 0)])),
+                Subtype(buf, DerivedTypeVariable(p2, None, labels=[Load(), HasField(MAX_POINTSTO_BITS, 0)])),
+                Subtype(p1, Pointer64(UInt32())),
+                Subtype(p2, Pointer64(SInt64())),
+            }
+        }
+        typehoon = proj.analyses.Typehoon(
+            type_constraints, func_f, var_mapping={None: {buf}}, stackvar_max_sizes={buf: 160}
+        )
+
+        sol = typehoon.solution[buf]
+        assert isinstance(sol, Array) and sol.element.size == 8 and sol.count == 20, sol
 
     def test_whole_object_takes_the_layout_of_its_pointer(self):
         # int len; char buf[64]; on the stack: the object is the entire pointee of p, and p + 4 is passed as a char *.

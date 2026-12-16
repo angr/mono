@@ -4778,22 +4778,39 @@ def normalize_cpp_function_name(name: str) -> str:
 
 
 @lru_cache(maxsize=32768)
-def _parse_cpp_decl(s: str) -> cxxheaderparser.simple.ParsedData | None:
+def _parse_cpp_decl(s: str) -> tuple[cxxheaderparser.simple.ParsedData | None, bool]:
     """
-    Run cxxheaderparser on a normalized C++ declaration and return its parse tree, or None if it cannot be parsed.
+    Run cxxheaderparser on a normalized C++ declaration and return its parse tree, or None if it cannot be parsed. The
+    second value is True if the declaration only parses with a placeholder return type.
 
     This method is cached to avoid re-parsing of the same declaration, which happens a lot during decompilation.
     """
     try:
-        return cxxheaderparser.simple.parse_string(s)
+        return cxxheaderparser.simple.parse_string(s), False
     except cxxheaderparser.errors.CxxParseError:
         # GCC-mangled (and thus, demangled) function names do not have return types encoded; let's try to prefix s with
         # "void" and try again
         try:
-            return cxxheaderparser.simple.parse_string("void " + s)
+            return cxxheaderparser.simple.parse_string("void " + s), True
         except cxxheaderparser.errors.CxxParseError:
             # if it still fails, we give up
-            return None
+            return None, False
+
+
+def cpp_decl_specifies_return_type(cpp_decl: str) -> bool:
+    """
+    Check if a C++ function declaration specifies the function return type.
+    The demangled Itanium name of a non-template function does not contain its return type. In these cases,
+    parse_cpp_file() returns a placeholder return type.
+    """
+    if cxxheaderparser is None:
+        raise ImportError("Please install cxxheaderparser to parse C++ definitions")
+
+    s = normalize_cpp_function_name(cpp_decl)
+    if s.startswith("int operator") and "int operator" not in cpp_decl:
+        # normalize_cpp_function_name() added the return type
+        return False
+    return not _parse_cpp_decl(s + "\n\n{}")[1]
 
 
 def parse_cpp_file(cpp_decl, with_param_names: bool = False):  # pylint: disable=unused-argument
@@ -4810,7 +4827,7 @@ def parse_cpp_file(cpp_decl, with_param_names: bool = False):  # pylint: disable
     # CppHeaderParser does not like missing function body
     s += "\n\n{}"
 
-    h = _parse_cpp_decl(s)
+    h, _ = _parse_cpp_decl(s)
 
     if h is None or not h.namespace:
         return None, None
@@ -4830,6 +4847,18 @@ def parse_cpp_file(cpp_decl, with_param_names: bool = False):  # pylint: disable
             func_decls[func_name] = proto
 
     return func_decls, {}
+
+
+@lru_cache(maxsize=32768)
+def cpp_decl_specifies_arguments_only(cpp_decl: str) -> bool:
+    """
+    Check if a C++ function declaration specifies every argument of the function but not its return type.
+    This is the case for the demangled Itanium function name that is neither a member nor a template.
+    """
+    if cpp_decl_specifies_return_type(cpp_decl):
+        return False
+    parsed, _ = parse_cpp_file(cpp_decl)
+    return bool(parsed) and len(parsed) == 1 and not isinstance(next(iter(parsed.values())), SimTypeCppFunction)
 
 
 def mangled_long_double_as_double(proto: SimTypeFunction, arch: Arch) -> SimTypeFunction:
