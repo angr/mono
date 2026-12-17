@@ -21,6 +21,7 @@ from angr.analyses.analysis import Analysis, register_analysis
 from angr.analyses.reaching_definitions import ReachingDefinitionsAnalysis, get_all_definitions
 from angr.calling_conventions import (
     SimCC,
+    SimCCAArch64,
     SimCCMicrosoftThiscall,
     SimCCReturnFacts,
     SimCCS390X,
@@ -63,6 +64,7 @@ from angr.sim_type import (
     cpp_decl_specifies_return_type,
     mangled_long_double_as_double,
     parse_cpp_file,
+    wchar_t_type,
 )
 from angr.sim_variable import SimRegisterVariable, SimStackVariable
 from angr.utils.constants import DEFAULT_STATEMENT
@@ -95,6 +97,8 @@ class CallSiteFact:
         self.return_value_used: bool = return_value_used
         self.return_fp_size: int | None = None  # 4=float, 8=double; None=integer/unknown
         self.args = []
+        # the register the call jumps through was the last argument candidate, and args leaves it out
+        self.call_target_dropped: bool = False
 
 
 class UpdateArgumentsOption:
@@ -324,7 +328,7 @@ class CallingConventionAnalysis(Analysis):
                             callsite_facts,
                             update_arguments=update_arguments,
                         )
-                        if prototype.args:
+                        if prototype.args or any(fact.call_target_dropped for fact in callsite_facts):
                             break
                 self.cc = cc  # type: ignore
                 self.prototype = prototype  # type: ignore
@@ -472,7 +476,9 @@ class CallingConventionAnalysis(Analysis):
             prototype = self._adjust_prototype(
                 prototype, callsite_facts, update_arguments=UpdateArgumentsOption.AlwaysUpdate
             )
-            if prototype.args:
+            # a call block whose only argument was the call target ends the search, as it did while the target counted
+            # as an argument
+            if prototype.args or fact.call_target_dropped:
                 break
 
         self.cc = cc
@@ -561,7 +567,8 @@ class CallingConventionAnalysis(Analysis):
         :param name:    The demangled name of the function.
         :return:        A tuple of the calling convention, the function type, and the library name if available.
         """
-        parsed, _ = parse_cpp_file(name)
+        os_name = self.project.simos.name if self.project.simos is not None else None
+        parsed, _ = parse_cpp_file(name, predefined_types={"wchar_t": wchar_t_type(self.project.arch, os_name)})
         if not parsed or len(parsed) != 1:
             return None
         proto = mangled_long_double_as_double(next(iter(parsed.values())), self.project.arch)
@@ -752,7 +759,48 @@ class CallingConventionAnalysis(Analysis):
         include_preds: bool = False,
     ) -> CallSiteFact | None:
         func = self.kb.functions[caller_addr]
-        subgraph = self._generate_callsite_subgraph(func, caller_block_addr, include_preds=include_preds)
+        func_graph = self._func_graph if self._func_graph is not None else func.graph
+        the_block = next(iter(nn for nn in func_graph if nn.addr == caller_block_addr), None)
+        if the_block is None:
+            return None
+
+        preds = [src for src in func_graph.predecessors(the_block) if src is not the_block] if include_preds else []
+        fact = self._analyze_callsite_window(func, caller_block_addr, call_insn_addr, preds[0] if preds else None)
+        if fact is None or fact.args:
+            return fact
+        # the first predecessor sets no argument, but in a loop that makes the call, the back edge may reload an
+        # argument register while the loop entry leaves the incoming value in place. Only a predecessor that the call
+        # block reaches closes such a loop; any other may write argument registers for its own use. Look at each such
+        # predecessor on its own, since registers set on different paths do not add up to one argument list, and accept
+        # its result only if every argument is a register that the predecessor or the call block writes and is not the
+        # register that holds the call target: a stack slot may hold an earlier call's argument, and a register may hold
+        # what an earlier call returned
+        back_preds = [pred for pred in preds[1:] if networkx.has_path(func_graph, the_block, pred)]
+        if not back_preds:
+            return fact
+        target_reg = self._call_target_reg_offset(the_block)
+        for pred in back_preds:
+            other = self._analyze_callsite_window(
+                func, caller_block_addr, call_insn_addr, pred, written_regs_only=True, exclude_reg=target_reg
+            )
+            if (
+                other is not None
+                and len(other.args) > len(fact.args)
+                and all(isinstance(arg, SimRegArg) for arg in other.args)
+            ):
+                fact = other
+        return fact
+
+    def _analyze_callsite_window(
+        self,
+        func: Function,
+        caller_block_addr: int,
+        call_insn_addr: int,
+        pred,
+        written_regs_only: bool = False,
+        exclude_reg: int | None = None,
+    ) -> CallSiteFact | None:
+        subgraph = self._generate_callsite_subgraph(func, caller_block_addr, pred=pred)
         if subgraph is None:
             # failed to generate a subgraph when the caller block cannot be found in the function graph
             return None
@@ -772,7 +820,27 @@ class CallingConventionAnalysis(Analysis):
             flavor=self._flavor,
         )
         # rda_model: Optional[ReachingDefinitionsModel] = self.kb.defs.get_model(caller.addr)
-        return self._collect_callsite_fact(caller_block, call_insn_addr, rda.model)
+        return self._collect_callsite_fact(
+            caller_block, call_insn_addr, rda.model, written_regs_only=written_regs_only, exclude_reg=exclude_reg
+        )
+
+    def _call_target_reg_offset(self, caller_block) -> int | None:
+        """
+        The offset of the register that the call ending the given block jumps through, or None.
+        """
+        size = caller_block.original_size if isinstance(caller_block, ailment.Block) else caller_block.size
+        if not size:
+            return None
+        try:
+            # unoptimized, so that a target the block loads itself stays a read of the register the call uses
+            irsb = self.project.factory.block(caller_block.addr, size=size, opt_level=0).vex
+        except SimTranslationError:
+            return None
+        if isinstance(irsb.next, RdTmp):
+            for stmt in irsb.statements:
+                if isinstance(stmt, WrTmp) and stmt.tmp == irsb.next.tmp:
+                    return stmt.data.offset if isinstance(stmt.data, Get) else None
+        return None
 
     def _extract_and_analyze_callsites(
         self,
@@ -855,7 +923,7 @@ class CallingConventionAnalysis(Analysis):
         self,
         func: Function,
         callsite_block_addr: int,
-        include_preds: bool = False,
+        pred=None,
     ) -> networkx.DiGraph | None:
         func_graph = self._func_graph if self._func_graph is not None else func.graph
 
@@ -866,12 +934,8 @@ class CallingConventionAnalysis(Analysis):
         subgraph = networkx.DiGraph()
         subgraph.add_node(the_block)
 
-        if include_preds:
-            # add a predecessor
-            for src, _, data in func_graph.in_edges(the_block, data=True):
-                if src is not the_block:
-                    subgraph.add_edge(src, the_block, **data)
-                    break  # only add the first non-cycle in-edge
+        if pred is not None:
+            subgraph.add_edge(pred, the_block, **func_graph.get_edge_data(pred, the_block))
 
         for _, dst, data in func_graph.out_edges(the_block, data=True):
             subgraph.add_edge(the_block, dst, **data)
@@ -905,6 +969,8 @@ class CallingConventionAnalysis(Analysis):
         caller_block,
         call_insn_addr: int,
         rda: ReachingDefinitionsModel,
+        written_regs_only: bool = False,
+        exclude_reg: int | None = None,
     ) -> CallSiteFact:
         fact = CallSiteFact(
             True,  # by default we treat all return values as used
@@ -914,7 +980,15 @@ class CallingConventionAnalysis(Analysis):
         if default_cc_cls is not None:
             cc: SimCC = default_cc_cls(self.project.arch)
             self._analyze_callsite_return_value_uses(cc, caller_block.addr, rda, fact)
-            self._analyze_callsite_arguments(cc, caller_block, call_insn_addr, rda, fact)
+            self._analyze_callsite_arguments(
+                cc,
+                caller_block,
+                call_insn_addr,
+                rda,
+                fact,
+                written_regs_only=written_regs_only,
+                exclude_reg=exclude_reg,
+            )
 
         return fact
 
@@ -985,6 +1059,8 @@ class CallingConventionAnalysis(Analysis):
         call_insn_addr: int,
         rda: ReachingDefinitionsModel,
         fact: CallSiteFact,
+        written_regs_only: bool = False,
+        exclude_reg: int | None = None,
     ) -> None:
         # determine if potential register and stack arguments are set
         observation_key = "insn", call_insn_addr, OP_BEFORE
@@ -1009,6 +1085,9 @@ class CallingConventionAnalysis(Analysis):
                 and not (d.codeloc.block_addr == caller_block.addr and d.codeloc.stmt_idx == DEFAULT_STATEMENT)
                 # registers clobbered by a preceding call are not arguments
                 and not (d.codeloc.stmt_idx is None and d.atom.reg_offset not in ret_reg_offsets)
+                # and, when only registers that instructions write count, neither is what a preceding call returned
+                and not (written_regs_only and d.codeloc.stmt_idx in (None, DEFAULT_STATEMENT))
+                and d.atom.reg_offset != exclude_reg
             ):
                 # do an extra check because of how entry and callN work on Xtensa
                 if isinstance(caller_block, ailment.Block) and self._likely_saving_temp_reg(
@@ -1066,6 +1145,16 @@ class CallingConventionAnalysis(Analysis):
         else:
             fact.args = temp_args
 
+        # a last argument in the register an indirect call jumps through is the call target. Only the last one: before
+        # other arguments, that register may be one the convention skips, such as r1 before a 64-bit pair on ARM
+        if (
+            fact.args
+            and isinstance(fact.args[-1], SimRegArg)
+            and self.project.arch.registers[fact.args[-1].reg_name][0] == self._call_target_reg_offset(caller_block)
+        ):
+            fact.args = fact.args[:-1]
+            fact.call_target_dropped = True
+
         if len(fact.args) == 1 and isinstance(fact.args[0], SimRegArg) and isinstance(caller_block, BlockNode):
             # A sole register argument whose value is used in an arithmetic operation before the call is likely a
             # leftover value, so we do not treat it as an argument
@@ -1083,6 +1172,36 @@ class CallingConventionAnalysis(Analysis):
                     for d in defs
                 ):
                     fact.args = []
+
+    def _call_target_reg_offset(self, caller_block) -> int | None:
+        """
+        The offset of the register that the call ending the given block jumps through, or None.
+        """
+        size = caller_block.original_size if isinstance(caller_block, ailment.Block) else caller_block.size
+        if not size:
+            return None
+        try:
+            # unoptimized, so that a target the block loads itself stays a read of the register the call uses
+            irsb = self.project.factory.block(caller_block.addr, size=size, opt_level=0).vex
+        except SimTranslationError:
+            return None
+        if not isinstance(irsb.next, RdTmp):
+            return None
+        ip_offset = self.project.arch.ip_offset
+        tmp_data = {}
+        ip_data = None
+        for stmt in irsb.statements:
+            if isinstance(stmt, WrTmp):
+                tmp_data[stmt.tmp] = stmt.data
+                if stmt.tmp == irsb.next.tmp:
+                    data = stmt.data
+                    # the RISC-V lifter writes the target to pc and jumps through pc
+                    if isinstance(data, Get) and data.offset == ip_offset and isinstance(ip_data, RdTmp):
+                        data = tmp_data.get(ip_data.tmp)
+                    return data.offset if isinstance(data, Get) else None
+            elif isinstance(stmt, Put) and stmt.offset == ip_offset:
+                ip_data = stmt.data
+        return None
 
     def _adjust_prototype(
         self,
@@ -1296,8 +1415,10 @@ class CallingConventionAnalysis(Analysis):
         self, input_args: set[SimRegArg | SimStackArg], for_matching: bool = True
     ) -> set[SimRegArg | SimStackArg]:
         """
-        Normalize FP sub-registers (``xmm0lq`` -> ``xmm0``, ``s0`` -> ``d0``) so they match FP_ARG_REGS, and on
-        AMD64/X86 expand GPR sub-registers (``edi`` -> ``rdi``).
+        Normalize FP sub-registers (``xmm0lq`` -> ``xmm0``, ``s0`` -> ``d0``) so they match FP_ARG_REGS, on
+        AMD64/X86 expand GPR sub-registers (``edi`` -> ``rdi``), and on AArch64 name a GPR sub-register by its full
+        register (``w1`` -> a 32-bit ``x1``) when the argument registers from the lowest one read up to it were all
+        read.
 
         On S390X with ``for_matching``, also expand GPR sub-registers (``r2_32`` -> ``r2``) and move stack args that
         sit in the low half of a big-endian 8-byte slot (``[0xa4]``) to the slot (``[0xa0]``), which is what
@@ -1309,6 +1430,7 @@ class CallingConventionAnalysis(Analysis):
 
         if self.project.arch.name in {"AMD64", "X86", "AARCH64"}:
             new_input_args = set()
+            narrowed: dict[str, SimRegArg] = {}  # AArch64: full register name -> the sub-register read it replaced
             for a in input_args:
                 if not isinstance(a, SimRegArg):
                     new_input_args.add(a)
@@ -1321,19 +1443,53 @@ class CallingConventionAnalysis(Analysis):
                         if arg not in new_input_args:
                             new_input_args.add(arg)
                         continue
-                elif a.size < self.project.arch.bytes and self.project.arch.name != "AARCH64":
+                elif a.size < self.project.arch.bytes:
                     full_reg_offset, full_reg_size = get_reg_offset_base_and_size(
                         reg_offset, self.project.arch, size=reg_size
                     )
                     full_reg_name = self.project.arch.translate_register_name(full_reg_offset, size=full_reg_size)
-                    arg = SimRegArg(full_reg_name, full_reg_size)
+                    # an AArch64 argument keeps the width it was read with (w1 is x1 read as 32 bits), as SimCCAArch64
+                    # places a 32-bit argument
+                    arg = SimRegArg(full_reg_name, a.size if self.project.arch.name == "AARCH64" else full_reg_size)
+                    if self.project.arch.name == "AARCH64" and a.reg_name != full_reg_name:
+                        narrowed[full_reg_name] = a
                     if arg not in new_input_args:
                         new_input_args.add(arg)
                     continue
                 new_input_args.add(a)
+            if narrowed:
+                self._drop_detached_aarch64_reads(new_input_args, narrowed)
             return new_input_args
 
         return set(input_args)
+
+    @staticmethod
+    def _drop_detached_aarch64_reads(input_args: set[SimRegArg | SimStackArg], narrowed: dict[str, SimRegArg]) -> None:
+        """
+        On AArch64, undo the renaming of a w register read to its x register when an argument register between the
+        lowest one the function reads and this one is not read, so that SimCC._match drops the read as it does any w
+        register. A callee prototype with one argument too many produces such a read: the demangled name of a static
+        C++ member function gives it a ``this``, so a call that sets x0-x3 for its four arguments seems to pass w4 as
+        well, and the caller, which never set w4, would take it as an argument of its own.
+
+        :param input_args:  The consolidated input arguments, updated in place.
+        :param narrowed:    Each full register name that replaced a w register read, mapped to that read.
+        """
+        regs = SimCCAArch64.ARG_REGS
+        read = {a.reg_name for a in input_args if isinstance(a, SimRegArg)}
+        for i, reg in enumerate(regs):
+            if reg not in narrowed or reg not in read:
+                continue
+            lowest = next(j for j, r in enumerate(regs) if r in read)
+            if all(r in read for r in regs[lowest:i]):
+                continue
+            w_read = narrowed[reg]
+            for a in [a for a in input_args if isinstance(a, SimRegArg) and a.reg_name == reg]:
+                if a.size == w_read.size:
+                    input_args.discard(a)
+            input_args.add(w_read)
+            if not any(isinstance(a, SimRegArg) and a.reg_name == reg for a in input_args):
+                read.discard(reg)
 
     def _consolidate_input_args_s390x(
         self, input_args: set[SimRegArg | SimStackArg], for_matching: bool
@@ -1689,9 +1845,10 @@ class CallingConventionAnalysis(Analysis):
                     if id(lib) not in seen and not isinstance(lib, SimSyscallLibrary):
                         seen.add(id(lib))
                         libs.append(lib)
+        os_name = self.project.simos.name if self.project.simos is not None else None
         for lib in libs:
             if lib.has_prototype(name):
-                proto = lib.get_prototype(name, arch=self.project.arch)
+                proto = lib.get_prototype(name, arch=self.project.arch, os_name=os_name)
                 if proto is not None:
                     return proto
         return None
@@ -2205,9 +2362,13 @@ class CallingConventionAnalysis(Analysis):
                 # This handles cases like fp_recursive where the FP return value is
                 # written in a predecessor block and the return block only does
                 # stack cleanup + ret.  We check both x87 PutI and vector register Put.
-                if not fpretval_updated:
+                # normalize() moves a split block's return-site flag onto the block that shares its
+                # end address, which may belong to another function, so a ret site is not always a
+                # node of the local transition graph.
+                local_graph = self._function.graph
+                if not fpretval_updated and ret_block in local_graph:
                     # First pass: direct predecessors (most common case + callee call detection)
-                    for pred in self._function.graph.predecessors(ret_block):
+                    for pred in local_graph.predecessors(ret_block):
                         try:
                             pred_irsb = self.project.factory.block(pred.addr, size=pred.size).vex
                         except SimTranslationError:
@@ -2351,8 +2512,11 @@ class CallingConventionAnalysis(Analysis):
         # If the CC has a real FP return register (not x87 stack) and the function
         # has FP register args but neither the integer nor FP return register is
         # written, the function likely returns its FP input unchanged (passthrough).
+        # A function with no return and no tail jump, whose every exit is a call
+        # that never comes back, passes nothing through.
         if (
             self._input_args
+            and (self._function.ret_sites or self._function.jumpout_sites)
             and isinstance(cc.FP_RETURN_VAL, SimRegArg)
             and cc.FP_RETURN_VAL.reg_name in self.project.arch.registers
         ):
