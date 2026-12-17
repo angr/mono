@@ -3,9 +3,9 @@
   "components": {
     "angr": {
       "upstream": "https://github.com/angr/angr",
-      "commit": "dd8d23f44bd3e6c9acdadfded8b3ae0c0048c34b",
-      "committed_at": "2026-12-16T01:34:57-07:00",
-      "subject": "Decompiler: Rewrite x87 status word tests in an optimization pass. (#8113)",
+      "commit": "a805334d3927098bb371486b659d0b9808fe3144",
+      "committed_at": "2026-12-17T03:34:13-07:00",
+      "subject": "Decompiler: Traverse and collect varuses in IncompleteSwitchCaseHeadStatement. (#8123)",
       "excluded": [],
       "sibling_sources_repointed_at_workspace": [
         "archinfo",
@@ -16,9 +16,9 @@
     },
     "angr-management": {
       "upstream": "https://github.com/angr/angr-management",
-      "commit": "a8ea790b77b344f81ec12a6eab046ae284ede42f",
-      "committed_at": "2026-12-14T13:37:00-07:00",
-      "subject": "[pre-commit.ci] pre-commit autoupdate (#1764)",
+      "commit": "58274426002f03f45f2310433aa2f71fb65e7de6",
+      "committed_at": "2026-12-16T16:54:44Z",
+      "subject": "Update version to 10.0.10.dev0 [ci skip]",
       "excluded": [
         "angrmanagement/resources/flirt_signatures",
         "angrmanagement/resources/library_docs"
@@ -52,9 +52,9 @@
     },
     "archinfo": {
       "upstream": "https://github.com/angr/archinfo",
-      "commit": "9757179cec0518f920c722d2152b1226a8538a79",
-      "committed_at": "2026-12-15T03:36:05-07:00",
-      "subject": "RISC-V, s390x: Fix ret_offset. (#403)",
+      "commit": "70f0c0a6bab09dcf02d750ed84602c3029d8b153",
+      "committed_at": "2026-12-16T16:54:45Z",
+      "subject": "Update version to 10.0.10.dev0 [ci skip]",
       "excluded": [],
       "sibling_sources_repointed_at_workspace": []
     },
@@ -68,9 +68,9 @@
     },
     "cle": {
       "upstream": "https://github.com/angr/cle",
-      "commit": "30e3960072a3ebb2738243e976d72bcf5e2516c2",
-      "committed_at": "2026-12-14T13:36:23-07:00",
-      "subject": "[pre-commit.ci] pre-commit autoupdate (#900)",
+      "commit": "7da6085036a6055ffc86021bc44a15cacb707dc8",
+      "committed_at": "2026-12-16T16:54:49Z",
+      "subject": "Update version to 10.0.10.dev0 [ci skip]",
       "excluded": [],
       "sibling_sources_repointed_at_workspace": [
         "archinfo",
@@ -103,9 +103,9 @@
     },
     "pyvex": {
       "upstream": "https://github.com/angr/pyvex",
-      "commit": "a524ebe34f7cdbb7e615301e42946638c0147dda",
-      "committed_at": "2026-12-15T21:00:06-07:00",
-      "subject": "analysis: Do not treat floating-point and vector constants as integers. (#623)",
+      "commit": "4e7e1f68ebd3463a02dd2d0dfe7541a82680dbcd",
+      "committed_at": "2026-12-16T16:54:50Z",
+      "subject": "Update version to 10.0.10.dev0 [ci skip]",
       "excluded": [
         ".gitmodules"
       ],
@@ -123,13 +123,13 @@
       "sibling_sources_repointed_at_workspace": []
     }
   },
-  "imported_at": "2026-12-16T11:58:11+00:00",
+  "imported_at": "2026-12-17T11:58:10+00:00",
   "fixtures": {
     "binaries": {
       "upstream": "https://github.com/angr/binaries",
-      "commit": "7f6878f0c6fe2c62d07b341c867dc7e919d251ee",
-      "committed_at": "2026-12-16T05:26:07Z",
-      "subject": "x86_64: Add the stack_struct_member_interference binary.",
+      "commit": "6fc9824cdf96608ffce2b79c0747fba58612f4e3",
+      "committed_at": "2026-12-16T16:54:47Z",
+      "subject": "Update version to 10.0.10.dev0 [ci skip]",
       "excluded": [],
       "sibling_sources_repointed_at_workspace": []
     }
