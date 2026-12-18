@@ -466,7 +466,23 @@ def _is_niche_decoded_index(expr) -> bool:
     return False
 
 
-def switch_extract_bitwiseand_jumptable_info(last_stmt: ailment.Stmt.Jump) -> tuple[Any, int, int | None] | None:
+def vvar_definitions(node) -> dict[int, ailment.Expr.Expression]:
+    """
+    The virtual variables that the blocks of a node assign, by variable ID, with their definitions.
+    """
+    blocks = node.nodes if isinstance(node, MultiNode) else [node]
+    return {
+        stmt.dst.varid: stmt.src
+        for block in blocks
+        if isinstance(block, ailment.Block)
+        for stmt in block.statements
+        if isinstance(stmt, ailment.Stmt.Assignment) and isinstance(stmt.dst, ailment.Expr.VirtualVariable)
+    }
+
+
+def switch_extract_bitwiseand_jumptable_info(
+    last_stmt: ailment.Stmt.Jump, vvar_defs: dict[int, ailment.Expr.Expression] | None = None
+) -> tuple[Any, int, int | None] | None:
     """
     Check the last statement of the switch-case header node (whose address is loaded from a jump table and computed
     using an index) and extract necessary information for rebuilding the switch-case construct.
@@ -489,6 +505,12 @@ def switch_extract_bitwiseand_jumptable_info(last_stmt: ailment.Stmt.Jump) -> tu
     A niche-decoded index (see ``_is_niche_decoded_index``) is bounded only by the jump table itself, so its upper bound
     is None.
 
+    :param vvar_defs:   The virtual variables the header node assigns, by variable ID, with their definitions. The
+                        jump target, or the index inside it, may be read through one of them instead of being
+                        computed inline, e.g. when case blocks shared with another jump table read the index or the
+                        target register too. An index variable is then the index expression, and its definition only
+                        gives the bounds.
+
     :return:            A tuple of ``(index expression, lower bound, upper bound)``, or None.
     """
 
@@ -497,6 +519,8 @@ def switch_extract_bitwiseand_jumptable_info(last_stmt: ailment.Stmt.Jump) -> tu
 
     # unpack the target expression
     target = last_stmt.target
+    if vvar_defs is not None and isinstance(target, ailment.Expr.VirtualVariable) and target.varid in vvar_defs:
+        target = vvar_defs[target.varid]
     jump_addr_offset = None
     jumptable_load_addr = None
     while True:
@@ -506,13 +530,19 @@ def switch_extract_bitwiseand_jumptable_info(last_stmt: ailment.Stmt.Jump) -> tu
             target = target.operand
             continue
         if isinstance(target, ailment.Expr.BinaryOp) and target.op == BinaryOpKind.Add:
-            if isinstance(target.operands[0], ailment.Expr.Const) and isinstance(target.operands[1], ailment.Expr.Load):
-                jump_addr_offset = target.operands[0].value
-                jumptable_load_addr = target.operands[1].addr
-                break
-            if isinstance(target.operands[1], ailment.Expr.Const) and isinstance(target.operands[0], ailment.Expr.Load):
-                jump_addr_offset = target.operands[1].value
-                jumptable_load_addr = target.operands[0].addr
+            offset, entry = target.operands
+            if not isinstance(offset, ailment.Expr.Const):
+                offset, entry = entry, offset
+            # A relative table may extend the loaded displacement before adding the base.
+            if (
+                isinstance(entry, ailment.Expr.Convert)
+                and entry.from_type == entry.to_type == ailment.Expr.Convert.TYPE_INT
+                and (entry.from_bits, entry.to_bits) in {(32, 64), (16, 32)}
+            ):
+                entry = entry.operand
+            if isinstance(offset, ailment.Expr.Const) and isinstance(entry, ailment.Expr.Load):
+                jump_addr_offset = offset.value
+                jumptable_load_addr = entry.addr
                 break
             return None
         if isinstance(target, ailment.Expr.Const):
@@ -546,9 +576,13 @@ def switch_extract_bitwiseand_jumptable_info(last_stmt: ailment.Stmt.Jump) -> tu
     index_expr = None
     lb = None
     ub: int | None = None
+    index_vvar = None
     while expr is not None:
         if isinstance(expr, ailment.Expr.BinaryOp):
             if expr.op == BinaryOpKind.Mul:
+                if index_vvar is not None:
+                    # the variable holds a scaled value, not the index
+                    return None
                 if isinstance(expr.operands[1], ailment.Expr.Const):
                     coeff = expr.operands[1].value
                     expr = expr.operands[0]
@@ -593,12 +627,23 @@ def switch_extract_bitwiseand_jumptable_info(last_stmt: ailment.Stmt.Jump) -> tu
         elif _is_niche_decoded_index(expr):
             if coeff is None:
                 return None
-            return expr, 0, None
+            return (index_vvar if index_vvar is not None else expr), 0, None
+        elif (
+            vvar_defs is not None
+            and index_vvar is None
+            and coeff is not None
+            and isinstance(expr, ailment.Expr.VirtualVariable)
+            and expr.varid in vvar_defs
+        ):
+            # the header node assigned the index to a variable: switch on the variable, and read its
+            # definition only for the bounds
+            index_vvar = expr
+            expr = vvar_defs[expr.varid]
         else:
             break
 
     if coeff is not None and index_expr is not None and lb is not None and ub is not None:
-        return index_expr, lb, ub
+        return (index_vvar if index_vvar is not None else index_expr), lb, ub
     return None
 
 
@@ -629,11 +674,6 @@ def insert_node(parent, insert_location: str, node, node_idx: int, label=None):
         else:  # if insert_location == "after":
             seq = SequenceNode(parent.addr, nodes=[parent.node, node])
         parent.node = seq
-    elif isinstance(parent, MultiNode):
-        if insert_location == "before":
-            parent.nodes.insert(node_idx, node)
-        else:
-            parent.nodes.insert(node_idx + 1, node)
     elif isinstance(parent, ConditionNode):
         if node_idx == 0:
             # true node
@@ -658,8 +698,8 @@ def insert_node(parent, insert_location: str, node, node_idx: int, label=None):
             parent.condition_and_nodes[node_idx] = (cond, child_node)
         insert_node(child_node, insert_location, node, 0)
     elif isinstance(parent, SwitchCaseNode):
-        # note that this case will be hit only when the parent node is not a container, such as SequenceNode or
-        # MultiNode. we always need to create a new SequenceNode and replace the original node in place.
+        # note that this case will be hit only when the parent node is not a container such as a SequenceNode. we
+        # always need to create a new SequenceNode and replace the original node in place.
 
         if label == "switch_expr":
             raise TypeError("You cannot insert a node after an expression.")
@@ -880,6 +920,36 @@ def last_node(node: BaseNode | Block) -> BaseNode | ailment.Block | None:
             return None
         return last_node(node.nodes[-1])
     return node
+
+
+def holds_incomplete_switch_case(node) -> bool:
+    """
+    Whether node is an IncompleteSwitchCaseNode, or a container that holds one somewhere inside it.
+
+    A jump table dispatch that LoweredSwitchSimplifier has already folded into an
+    IncompleteSwitchCaseNode reaches the structuring schemas wrapped in whatever loop, sequence and
+    code nodes the enclosing region produced. A schema that would rebuild the switch out of the
+    graph has to see through those wrappers, because rebuilding it discards the folded node together
+    with all of its case nodes.
+
+    MultiNode is not walked: it holds blocks and nothing else.
+    """
+    stack = [node]
+    seen: set[int] = set()
+    while stack:
+        current = stack.pop()
+        if current is None or id(current) in seen:
+            continue
+        seen.add(id(current))
+        if isinstance(current, IncompleteSwitchCaseNode):
+            return True
+        if isinstance(current, CodeNode):
+            stack.append(current.node)
+        elif isinstance(current, LoopNode):
+            stack.append(current.sequence_node)
+        elif isinstance(current, SequenceNode):
+            stack.extend(current.nodes)
+    return False
 
 
 def first_nonlabel_node(seq: SequenceNode) -> BaseNode | ailment.Block | None:
