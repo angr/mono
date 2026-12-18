@@ -3,9 +3,9 @@
   "components": {
     "angr": {
       "upstream": "https://github.com/angr/angr",
-      "commit": "a805334d3927098bb371486b659d0b9808fe3144",
-      "committed_at": "2026-12-17T03:34:13-07:00",
-      "subject": "Decompiler: Traverse and collect varuses in IncompleteSwitchCaseHeadStatement. (#8123)",
+      "commit": "c8f753437bffea3f3cfb9b751ea21062c74971af",
+      "committed_at": "2026-12-17T13:44:35-07:00",
+      "subject": "readv/writev: return the total number of bytes transferred (#8120)",
       "excluded": [],
       "sibling_sources_repointed_at_workspace": [
         "archinfo",
@@ -123,13 +123,13 @@
       "sibling_sources_repointed_at_workspace": []
     }
   },
-  "imported_at": "2026-12-17T11:58:10+00:00",
+  "imported_at": "2026-12-18T04:41:13+00:00",
   "fixtures": {
     "binaries": {
       "upstream": "https://github.com/angr/binaries",
-      "commit": "6fc9824cdf96608ffce2b79c0747fba58612f4e3",
-      "committed_at": "2026-12-16T16:54:47Z",
-      "subject": "Update version to 10.0.10.dev0 [ci skip]",
+      "commit": "e3430c637b9d750caa063e00872b5a0b15b70d96",
+      "committed_at": "2026-12-17T13:41:07-07:00",
+      "subject": "Add armel/powerpanel_stripped for a CFGFast KeyError test (#290)",
       "excluded": [],
       "sibling_sources_repointed_at_workspace": []
     }
