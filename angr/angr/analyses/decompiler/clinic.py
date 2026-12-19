@@ -3740,6 +3740,7 @@ class Clinic(Analysis, Serializable):
         tmp_kb = KnowledgeBase(self.project)
         tmp_kb.functions = self.kb.functions
         tmp_kb.register_plugin("variables", self.kb.dec_variables)
+        tmp_kb.register_plugin("labels", self.kb.labels)
         stack_region_vars = self._seed_stack_regions(vvar2vvar, ail_graph, arg_vvars)
         cfti = CrossFunctionTypeInference(self.project, self.kb, self.function, self.flavor)
         cfti.populate_global_variables(tmp_kb.variables.get_global_manager(self.flavor))
@@ -5388,7 +5389,7 @@ class Clinic(Analysis, Serializable):
 
     @staticmethod
     def _collect_externs(ail_graph, kb, variable_map: VariableMap, flavor: str | None):
-        global_vars = kb.dec_variables.get_global_manager(flavor).get_variables()
+        global_manager = kb.dec_variables.get_global_manager(flavor)
         walker = ailment.AILBlockRewriter()
         variables = set()
 
@@ -5403,13 +5404,13 @@ class Clinic(Analysis, Serializable):
                 variable_map.variable(expr),
                 variable_map.reference_variable(expr),
             ]:
-                if v and v in global_vars:
+                if v and global_manager.has_variable(v):
                     variables.add(v)
             return ailment.AILBlockRewriter._handle_expr(walker, expr_idx, expr, stmt_idx, stmt, block)
 
         def handle_Store(stmt_idx: int, stmt: ailment.statement.Store, block: ailment.Block | None):
             store_var = variable_map.variable(stmt)
-            if store_var and store_var in global_vars:
+            if store_var and global_manager.has_variable(store_var):
                 variables.add(store_var)
             return ailment.AILBlockRewriter._handle_Store(walker, stmt_idx, stmt, block)
 

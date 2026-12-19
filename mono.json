@@ -3,9 +3,9 @@
   "components": {
     "angr": {
       "upstream": "https://github.com/angr/angr",
-      "commit": "1ba50afeffc01b2f483b36490599057bbed5fbc2",
-      "committed_at": "2026-12-18T12:51:26-07:00",
-      "subject": "FactCollector: Let a callee read its arguments before the call writes the return register. (#8114)",
+      "commit": "faaa72fd9a3199a651ef64da2c9716746db4d13f",
+      "committed_at": "2026-12-19T00:14:02-07:00",
+      "subject": "Clinic: Look up global variables by hash when collecting externs. (#8140)",
       "excluded": [],
       "sibling_sources_repointed_at_workspace": [
         "archinfo",
@@ -16,9 +16,9 @@
     },
     "angr-management": {
       "upstream": "https://github.com/angr/angr-management",
-      "commit": "58274426002f03f45f2310433aa2f71fb65e7de6",
-      "committed_at": "2026-12-16T16:54:44Z",
-      "subject": "Update version to 10.0.10.dev0 [ci skip]",
+      "commit": "eff1a69a6cff9fc4684a63433994a45b227e3785",
+      "committed_at": "2026-12-18T19:39:29-07:00",
+      "subject": "Function table: Load full functions for the Size and Complexity columns. (#1765)",
       "excluded": [
         "angrmanagement/resources/flirt_signatures",
         "angrmanagement/resources/library_docs"
@@ -103,9 +103,9 @@
     },
     "pyvex": {
       "upstream": "https://github.com/angr/pyvex",
-      "commit": "d8ebf0be6a78275586a8fc32b9c3120bd86a880c",
-      "committed_at": "2026-12-18T12:45:37-07:00",
-      "subject": "Faster lifting: trim the post-processing and add data reference windows. (#626)",
+      "commit": "654a441cf5c80f8a8ee6ed7326abd87638df2f0a",
+      "committed_at": "2026-12-18T18:39:26-07:00",
+      "subject": "Collect the exits of a block after inserting the division-by-zero exits. (#627)",
       "excluded": [
         ".gitmodules"
       ],
@@ -123,13 +123,13 @@
       "sibling_sources_repointed_at_workspace": []
     }
   },
-  "imported_at": "2026-12-18T22:36:00+00:00",
+  "imported_at": "2026-12-19T22:31:13+00:00",
   "fixtures": {
     "binaries": {
       "upstream": "https://github.com/angr/binaries",
-      "commit": "758ef8ecb2f262c1523cfcf6bb029816a5353abe",
-      "committed_at": "2026-12-18T12:49:29-07:00",
-      "subject": "Add i386 x87 rounding residuals with a live long double and a rounded copy (#293)",
+      "commit": "7c0a8b5eb267a80f4157ff00e29a846db7c2db58",
+      "committed_at": "2026-12-18T18:08:33-07:00",
+      "subject": "Add an x86-64 object whose structured tree is deeper than a recursive walk (#220)",
       "excluded": [],
       "sibling_sources_repointed_at_workspace": []
     }

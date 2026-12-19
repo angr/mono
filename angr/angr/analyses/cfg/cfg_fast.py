@@ -2428,7 +2428,7 @@ class CFGFast(ForwardAnalysis[CFGNode, CFGNode, CFGJob, int, object], CFGBase): 
                 if exc_block_addr is None:
                     continue
 
-                the_func = self.kb.functions.get_by_addr(func_addr, meta_only=True)
+                the_func = self.kb.functions.get_by_addr(func_addr)
                 if exc_block_addr in the_func.block_addrs_set:
                     continue
                 jobs += self._create_jobs(
@@ -3796,6 +3796,8 @@ class CFGFast(ForwardAnalysis[CFGNode, CFGNode, CFGJob, int, object], CFGBase): 
             ins_len = None
             for i, stmt in enumerate(irsb.statements):
                 if isinstance(stmt, pyvex.IRStmt.Exit):
+                    if self._is_division_fault_exit(ins_addr, stmt):
+                        continue
                     if not self.project.arch.branch_delay_slot:
                         branch_ins_addr = ins_addr
                     elif last_ins_addr is None or (ins_len is not None and ins_len > ins_addr - last_ins_addr):
@@ -3817,6 +3819,8 @@ class CFGFast(ForwardAnalysis[CFGNode, CFGNode, CFGJob, int, object], CFGBase): 
                     ins_len = stmt.len
         else:
             for ins_addr, stmt_idx, exit_stmt in irsb.exit_statements:
+                if self._is_division_fault_exit(ins_addr, exit_stmt):
+                    continue
                 branch_ins_addr = ins_addr
                 if (
                     self.project.arch.branch_delay_slot
@@ -5504,7 +5508,7 @@ class CFGFast(ForwardAnalysis[CFGNode, CFGNode, CFGJob, int, object], CFGBase): 
                 # TODO: Include conditional jumps that jump to data
 
         for func_addr in full_funcs_to_remove:
-            func = self.kb.functions.get_by_addr(func_addr, meta_only=True)
+            func = self.kb.functions.get_by_addr(func_addr)
             for block_addr in list(func.block_addrs_set):
                 cfg_node = self.model.get_any_node(block_addr)
                 if cfg_node is not None:
@@ -5652,7 +5656,7 @@ class CFGFast(ForwardAnalysis[CFGNode, CFGNode, CFGJob, int, object], CFGBase): 
             for jumpout_func_addr in jumpout_targets:
                 if jumpout_func_addr in self.functions:
                     jumpout_target_endpoints |= set(
-                        self._get_return_endpoints(self.functions.get_by_addr(jumpout_func_addr, meta_only=True))
+                        self._get_return_endpoints(self.functions.get_by_addr(jumpout_func_addr))
                     )
 
             endpoints = jumpout_target_endpoints
@@ -5701,19 +5705,20 @@ class CFGFast(ForwardAnalysis[CFGNode, CFGNode, CFGJob, int, object], CFGBase): 
                 continue
 
             func_addr_str = hex(func_addr) if isinstance(func_addr, int) else str(func_addr)
+            func = self.functions.get_by_addr(func_addr)
 
             # get the node on CFG
-            if func_meta.startpoint is None:
+            if func.startpoint is None:
                 l.warning("Function %s does not have a startpoint (yet).", func_addr_str)
                 continue
 
-            startpoint = self.model.get_any_node(func_meta.startpoint.addr)
+            startpoint = self.model.get_any_node(func.startpoint.addr)
             if startpoint is None:
                 # weird...
                 l.warning("No CFGNode is found for function %s in make_return_edges().", func_addr_str)
                 continue
 
-            endpoints = self._get_return_sources(func_meta)
+            endpoints = self._get_return_sources(func)
 
             # get all callers
             callers = self.model.get_predecessors(startpoint, jumpkind="Ijk_Call")
@@ -6957,6 +6962,15 @@ class CFGFast(ForwardAnalysis[CFGNode, CFGNode, CFGJob, int, object], CFGBase): 
             and isinstance(exit_stmt.dst, pyvex.const.IRConst)
             and exit_stmt.dst.value == branch_ins_addr
             and exit_stmt.jumpkind == "Ijk_Boring"
+        )
+
+    def _is_division_fault_exit(self, ins_addr: int, exit_stmt: pyvex.stmt.Exit) -> bool:
+        """
+        Check if an exit is the division-by-zero exit that pyvex adds before an integer division. Its target is the
+        dividing instruction itself.
+        """
+        return exit_stmt.jumpkind == "Ijk_SigFPE_IntDiv" and exit_stmt.dst.value == get_real_address_if_arm(
+            self.project.arch, ins_addr
         )
 
     def _remove_jobs_by_source_node_addr(self, addr: int):

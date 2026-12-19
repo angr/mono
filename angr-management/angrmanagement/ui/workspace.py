@@ -767,11 +767,13 @@ class Workspace:
 
         project = self.main_instance.project.am_obj
         if project.llm_client is None:
-            QMessageBox.warning(
-                self._main_window,
-                "LLM Refine",
-                "No LLM client configured.\n\nGo to File \u2192 Preferences \u2192 LLM to set a model.",
-            )
+            if Conf.llm_model:
+                message = (
+                    'LLM support requires additional packages.\n\nInstall them with "pip install angr-management[llm]".'
+                )
+            else:
+                message = "No LLM client configured.\n\nGo to File \u2192 Preferences \u2192 LLM to set a model."
+            QMessageBox.warning(self._main_window, "LLM Refine", message)
             return
 
         code_view: CodeView | None = self.view_manager.first_view_in_category("pseudocode")
@@ -1187,6 +1189,11 @@ class Workspace:
         func = locate_function(self.main_instance, addr)
         if func is None:
             _l.warning("Could not determine function for addr %#x", addr)
+            return
+        node = cfg.get_any_node(addr, anyaddr=True)
+        if node is None or not node.size:
+            # SimProcedures, syscalls and extern functions do not have bytes
+            _l.warning("Address %#x does not have code to undefine", addr)
             return
 
         md = MemoryData(addr, 1, MemoryDataSort.Integer)  # FIXME: Type, expand size
