@@ -37,7 +37,10 @@ from angr.ailment.expression import (
 from angr.analyses.analysis import Analysis, register_analysis
 from angr.analyses.calling_convention.fact_collector import FactCollector
 from angr.analyses.cfg.cfg_base import CFGBase
-from angr.analyses.cfg.indirect_jump_resolvers.jumptable import has_niche_decoded_index
+from angr.analyses.cfg.indirect_jump_resolvers.jumptable import (
+    has_masked_jump_target_index,
+    has_niche_decoded_index,
+)
 from angr.analyses.decompiler.block_simplifier import BlockSimplifier, PeepholeOptimizationBundle
 from angr.analyses.decompiler.callsite_maker import CallSiteMaker
 from angr.analyses.decompiler.optimization_pass_registry import name_to_pass, pass_to_name
@@ -69,7 +72,7 @@ from angr.code_location import ExternalCodeLocation
 from angr.codenode import BlockNode, FuncNode
 from angr.enums import Flavors
 from angr.errors import AngrDecompilationComplexityError, AngrDecompilationError, SimTranslationError
-from angr.go.sim_type import GoSimType
+from angr.go.sim_type import GoSimType, GoSimTypeUnsafePointer
 from angr.go.typehoon.translator import GoTypeTranslator
 from angr.knowledge_base import KnowledgeBase
 from angr.knowledge_plugins.cfg.memory_data import MemoryDataSort
@@ -3362,6 +3365,8 @@ class Clinic(Analysis, Serializable):
                 ty is not None
                 and not isinstance(ty, SimTypeBottom)
                 and ty.size == args[i].with_arch(self.project.arch).size
+                # a parameter declared unsafe.Pointer only gives way to a typed pointer
+                and (not isinstance(args[i], GoSimTypeUnsafePointer) or isinstance(ty, SimTypePointer))
             ):
                 args[i] = ty
                 changed = True
@@ -3542,11 +3547,15 @@ class Clinic(Analysis, Serializable):
             if vex.jumpkind != "Ijk_Call" or not isinstance(vex.next, pyvex.IRExpr.Const):
                 continue
             callee_func = self.project.kb.functions.function(addr=vex.next.con.value)
-            callee_proto = callee_func.get_prototype(self.flavor) if callee_func is not None else None
+            if callee_func is None:
+                continue
+            callee_proto = callee_func.get_prototype(self.flavor)
             if callee_proto is None:
                 continue
-            for callee_arg_ty in callee_proto.args:
-                if isinstance(callee_arg_ty, SimTypeDouble):
+            callee_cc = callee_func.calling_convention
+            for i, callee_arg_ty in enumerate(callee_proto.args):
+                # a double passed in an xmm register occupies no stack slots
+                if isinstance(callee_arg_ty, SimTypeDouble) and not (callee_cc is not None and callee_cc.is_xmm_arg(i)):
                     callee_uses_double = True
                     break
             if callee_uses_double:
@@ -3643,11 +3652,15 @@ class Clinic(Analysis, Serializable):
             if vex.jumpkind != "Ijk_Call" or not isinstance(vex.next, pyvex.IRExpr.Const):
                 continue
             callee_func = self.project.kb.functions.function(addr=vex.next.con.value)
-            callee_proto = callee_func.get_prototype(self.flavor) if callee_func is not None else None
+            if callee_func is None:
+                continue
+            callee_proto = callee_func.get_prototype(self.flavor)
             if callee_proto is None:
                 continue
-            for callee_arg_ty in callee_proto.args:
-                if isinstance(callee_arg_ty, SimTypeDouble):
+            callee_cc = callee_func.calling_convention
+            for i, callee_arg_ty in enumerate(callee_proto.args):
+                # a double passed in an xmm register occupies no stack slots
+                if isinstance(callee_arg_ty, SimTypeDouble) and not (callee_cc is not None and callee_cc.is_xmm_arg(i)):
                     callee_uses_double = True
                     break
             if callee_uses_double:
@@ -4286,8 +4299,10 @@ class Clinic(Analysis, Serializable):
                         # Create a new global variable if there isn't one already
                         global_vars = global_variables.get_global_variables(symbol.rebased_addr)
                         if not global_vars:
-                            global_var = SimMemoryVariable(symbol.rebased_addr, symbol.size, name=symbol.name)
-                            global_var.renamed = True
+                            global_var = SimMemoryVariable(
+                                symbol.rebased_addr, symbol.size, name=symbol.name or f"g_{symbol.rebased_addr:x}"
+                            )
+                            global_var.renamed = bool(symbol.name)
                             global_variables.add_variable("global", global_var.addr, global_var)
                             global_vars = {global_var}
                 if global_vars:
@@ -4697,6 +4712,38 @@ class Clinic(Analysis, Serializable):
             if changed:
                 block.statements = stmts
 
+    @staticmethod
+    def _same_ite_condition(left: Expression, right: Expression, tmp_defs: dict, depth: int = 10) -> bool:
+        """Match two lifted comparisons of the same temporary, including casts introduced by the lifter."""
+        if depth == 0:
+            return False
+        if isinstance(left, ailment.Expr.Tmp) and isinstance(right, ailment.Expr.Tmp) and left.tmp_idx == right.tmp_idx:
+            return True
+        left = Clinic._resolve_tmp(left, tmp_defs)
+        right = Clinic._resolve_tmp(right, tmp_defs)
+        if isinstance(left, ailment.Expr.Const) and isinstance(right, ailment.Expr.Const):
+            return left.likes(right)
+        if isinstance(left, ailment.Expr.Convert) and isinstance(right, ailment.Expr.Convert):
+            return (
+                left.bits == right.bits
+                and left.from_bits == right.from_bits
+                and left.from_type == right.from_type == ailment.Expr.Convert.TYPE_INT
+                and left.to_type == right.to_type == ailment.Expr.Convert.TYPE_INT
+                and left.is_signed == right.is_signed
+                and Clinic._same_ite_condition(left.operand, right.operand, tmp_defs, depth - 1)
+            )
+        if isinstance(left, ailment.Expr.BinaryOp) and isinstance(right, ailment.Expr.BinaryOp):
+            return (
+                left.op == right.op
+                and left.signed == right.signed
+                and left.op in ailment.Expr.COMPARISON_OPS
+                and all(
+                    Clinic._same_ite_condition(a, b, tmp_defs, depth - 1) for a, b in zip(left.operands, right.operands)
+                )
+            )
+        # Two distinct reads of a register or memory need not give the same value.
+        return False
+
     def _rewrite_ite_expressions(self, ail_graph):
         cfg = self._cfg
         self._fold_bool_ites(ail_graph)
@@ -4705,7 +4752,7 @@ class Clinic(Analysis, Serializable):
             if cfg is not None and block.addr in cfg.jump_tables:
                 continue
 
-            ite_ins_addrs = []
+            conditions = {}
             cas_ins_addrs = set()
             # the first ITE of an instruction is the one _create_triangle_for_ite_expression rewrites, so it alone
             # decides (x87 fistp: the fptag check precedes the saturation ITE)
@@ -4723,8 +4770,17 @@ class Clinic(Analysis, Serializable):
                     if not self._is_fptag_nan_ite(stmt.src, tmp_defs, self.project.arch) and not self._is_cmpf_ite(
                         stmt.src, tmp_defs
                     ):
-                        ite_ins_addrs.append(ins_addr)
+                        conditions[ins_addr] = stmt.src.cond
 
+            ite_ins_addrs = list(conditions)
+            if len(conditions) > 1 and isinstance(block.statements[-1], ailment.Stmt.Return):
+                # The words of a result can be selected together (e.g. both words of a Go error).
+                # Splitting each select into a diamond invents paths where the two decisions disagree.
+                paired = set()
+                for a, b in itertools.pairwise(conditions):
+                    if self._same_ite_condition(conditions[a], conditions[b], tmp_defs):
+                        paired.update((a, b))
+                ite_ins_addrs = [addr for addr in ite_ins_addrs if addr not in paired]
             if ite_ins_addrs:
                 block_and_ite_ins_addrs.append((block, ite_ins_addrs))
 
@@ -4939,8 +4995,12 @@ class Clinic(Analysis, Serializable):
                         ^ isinstance(jump_stmt.false_target, ailment.expression.Const)
                     ):
                         continue
-                    # the dispatch block decodes a niche-encoded index itself; its predecessors are not bounds checks
-                    if has_niche_decoded_index(self.project.factory.block(block_addr).vex):
+                    # the dispatch block bounds its index itself, by decoding a niche-encoded discriminant or by a
+                    # mask; its predecessors are not bounds checks
+                    vex_block = self.project.factory.block(block_addr).vex
+                    if isinstance(vex_block, pyvex.IRSB) and (
+                        has_niche_decoded_index(vex_block) or has_masked_jump_target_index(vex_block)
+                    ):
                         continue
                     # found it
                     candidates.append(block_node)
@@ -5194,6 +5254,7 @@ class Clinic(Analysis, Serializable):
                     ail_graph.add_edge(intended_head_1, succ)
 
         # split other heads
+        dropped_edges: list[tuple[ailment.Block, ailment.Block]] = []
         for o in other_heads:
             if other_head_split_insns > 0:
                 o_block = self.project.factory.block(o.addr, size=o.original_size)
@@ -5244,9 +5305,16 @@ class Clinic(Analysis, Serializable):
                     ail_graph.add_edge(new_head, new_head)
                 elif succ is indirect_jump_node:
                     ail_graph.add_edge(new_head, intended_head_1)
-                else:
-                    # it should be going to the default node. ignore it
-                    pass
+                elif new_head is o:
+                    # usually the default node, which intended_head_1 also reaches. a split head is left out: its other
+                    # successors follow the tail it shares with intended_head_1
+                    dropped_edges.append((new_head, succ))
+
+        # put back each dropped edge whose target the entry no longer reaches, such as a loop only this head enters
+        entry = next(n for n in ail_graph if (n.addr, n.idx) == self.entry_node_addr)
+        for src, dst in dropped_edges:
+            if dst is not entry and dst not in networkx.descendants(ail_graph, entry):
+                ail_graph.add_edge(src, dst)
 
     def _fix_abnormal_switch_case_heads_case3(
         self, indirect_jump_node: ailment.Block, other_heads: list[ailment.Block]
