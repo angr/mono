@@ -7,12 +7,14 @@ from __future__ import annotations
 __package__ = __package__ or "tests.analyses"  # pylint:disable=redefined-builtin
 
 import os
+import re
 import unittest
 
 import archinfo
 import cle
 
 import angr
+from angr.analyses.decompiler import Decompiler
 from angr.calling_conventions import (
     GO_ABI0_CC,
     SimCCGoAArch64,
@@ -22,6 +24,7 @@ from angr.calling_conventions import (
     SimCCGoARM,
     SimCCGoX86,
     SimCCSystemVAMD64,
+    SimComboArg,
     SimRegArg,
     SimStackArg,
     default_cc,
@@ -29,6 +32,7 @@ from angr.calling_conventions import (
     go_cc_class,
 )
 from angr.enums import Flavors
+from angr.go.utils.version import _buildinfo_version
 from angr.sim_type import (
     SimStruct,
     SimTypeBottom,
@@ -38,6 +42,7 @@ from angr.sim_type import (
     SimTypeFunction,
     SimTypeInt,
     SimTypeLong,
+    SimTypeNum,
     SimTypePointer,
 )
 from tests.common import bin_location, load_project_with_scoped_cfg
@@ -212,6 +217,14 @@ class TestGoReturnValues(unittest.TestCase):
         ret = SimStruct({"r0": SimTypeLong(), "r1": iface}, name="ret").with_arch(ARCH)
         assert _reg_names(self.cc.return_val(ret)) == {"rax", "rbx", "rcx"}
 
+    def test_packed_slice_result(self):
+        arch = archinfo.ArchAArch64()
+        packed = SimTypeNum(3 * arch.bits, signed=False)
+        ret = SimCCGoAArch64(arch).return_val(packed)
+        assert isinstance(ret, SimComboArg)
+        assert ret.locations == [SimRegArg(r, 8) for r in ("x0", "x1", "x2")]
+        assert _stack_offsets(SimCCGoAArch64ABI0(arch).return_val(packed)) == {8, 16, 24}
+
 
 class TestGoABI0(unittest.TestCase):
     """Go's legacy all-stack ABI0."""
@@ -233,6 +246,81 @@ class TestGoCallingConventionRecovery(unittest.TestCase):
         proj = angr.Project(GO_BINARY, auto_load_libs=False)
         cfg = proj.analyses.CFGFast(regions=[(start, end)], normalize=True)
         return proj, cfg
+
+    def test_slice_capacity_across_calls(self):
+        # appendTable returns the []rune it builds by repeatedly calling appendRange.
+        path = os.path.join(test_location, "x86_64", "go", "corpus", "age-keygen-v1.3.1-linux-amd64")
+        loader = cle.Loader(path, auto_load_libs=False)
+        table_sym = loader.find_symbol("regexp/syntax.appendTable")
+        range_sym = loader.find_symbol("regexp/syntax.appendRange")
+        assert table_sym is not None and range_sym is not None
+        table, append_range = table_sym.rebased_addr, range_sym.rebased_addr
+        proj, cfg = load_project_with_scoped_cfg(path, table, extra_func_addrs=[append_range], call_tree_depth=2)
+
+        for stage in ("initial", "forced", "after_decompilation"):
+            if stage == "after_decompilation":
+                # Clinic promotes the inferred return to CCA_DECOMPILER. It must still survive reanalysis.
+                proj.analyses[Decompiler].prep(fail_fast=True)(proj.kb.functions[append_range], cfg=cfg.model)
+            if stage != "initial":
+                proj.analyses.CompleteCallingConventions(cfg=cfg.model, force=True, recover_variables=True)
+            for addr in (table, append_range):
+                func = proj.kb.functions[addr]
+                assert func.prototype is not None and func.calling_convention is not None
+                ret = func.calling_convention.return_val(func.prototype.returnty)
+                assert isinstance(ret, SimComboArg)
+                assert ret.locations == [SimRegArg(r, 8) for r in ("rax", "rbx", "rcx")]
+
+        dec = proj.analyses[Decompiler].prep(fail_fast=True)(proj.kb.functions[table], cfg=cfg.model)
+        assert dec.codegen is not None
+        text = dec.codegen.text
+        assert text is not None
+        calls = re.findall(r"(\w+) = regexp/syntax\.appendRange\(\w+, \w+, (\w+),", text)
+        assert len(calls) == 4, text
+        for result, cap in calls:
+            assert f"{cap} = {result} >> 128;" in text, text
+        assert re.search(rf"return CONCAT\({calls[0][1]}, CONCAT\(\w+, \w+\)\);", text), text
+
+    def test_header_and_error_results(self):
+        path = os.path.join(test_location, "aarch64", "go", "corpus", "age-v1.3.1-darwin-arm64")
+        flags, next_rune = 0x1000D8DB0, 0x1000DC5E0
+        environ, dedup_env, syscall_env = 0x100155780, 0x100155930, 0x1000A7060
+        proj, cfg = load_project_with_scoped_cfg(
+            path, flags, extra_func_addrs=[next_rune, environ, dedup_env, syscall_env], call_tree_depth=1
+        )
+
+        def decompile(addr: int) -> str:
+            dec = proj.analyses[Decompiler].prep(fail_fast=True)(proj.kb.functions[addr], cfg=cfg.model)
+            assert dec.codegen is not None
+            code = dec.codegen.text
+            assert code is not None
+            return code
+
+        # parsePerlFlags returns (string, error). On nextRune failure the leading rune
+        # shifts the two error words by one register relative to the caller's result.
+        text = decompile(flags)
+        rune = re.search(r"(\w+) = regexp/syntax\.nextRune\(", text)
+        assert rune is not None, text
+        returns = [line for line in text.splitlines() if "return CONCAT(" in line]
+        assert len(returns) == 8 and all(line.count("CONCAT(") == 3 for line in returns), text
+        assert any(f"{rune[1]} >> 192" in line and "CONCAT(0, 0)" in line for line in returns), text
+        assert f"{rune[1]} >> 0x100" in text, text
+
+        # environ returns ([]string, error). Both words of the error are selected
+        # together and the capacity comes from the third word of dedupEnvCase.
+        text = decompile(environ)
+        dedup = re.search(r"(\w+) = os/exec\.dedupEnvCase\(", text)
+        assert dedup is not None and "goto " not in text, text
+        ret = next(line for line in text.splitlines() if "return CONCAT(" in line)
+        assert ret.count("?") == 2 and ret.count("CONCAT(") == 4, text
+        assert all(f"{dedup[1]} >> {shift}" in ret for shift in ("128", "192", "0x100")), text
+
+        proj.analyses.CompleteCallingConventions(cfg=cfg.model, force=True, recover_variables=True)
+        for addr, words in ((flags, 4), (next_rune, 5), (environ, 5), (dedup_env, 5), (syscall_env, 3)):
+            func = proj.kb.functions[addr]
+            assert func.prototype is not None and func.calling_convention is not None
+            result = func.calling_convention.return_val(func.prototype.returnty)
+            assert isinstance(result, SimComboArg)
+            assert result.locations == [SimRegArg(f"x{i}", 8) for i in range(words)]
 
     def test_fibonacci_takes_one_integer_argument_in_rax(self):
         # main.fibonacci is `func fibonacci(n int) int`: one argument in rax, one result in rax
@@ -401,6 +489,9 @@ class TestGoCallingConventionByVersion(unittest.TestCase):
             (("x86_64", "go", "go1.15.15", "basics"), (1, 15), SimCCGoAMD64ABI0),
             (("x86_64", "go", "go1.16.15", "basics"), (1, 16), SimCCGoAMD64ABI0),
             (("x86_64", "go", "go1.22.5", "basics"), (1, 22), SimCCGoAMD64),
+            # stripped go1.27.0 builds whose read-only data names go1.9 first; only the build-info blob is right
+            (("x86_64", "go", "corpus", "u-root-v0.16.0-darwin-amd64"), (1, 27), SimCCGoAMD64),
+            (("x86_64", "go", "corpus", "u-root-v0.16.0-windows-amd64.exe"), (1, 27), SimCCGoAMD64),
             (("aarch64", "langdetect_go_go1.17.13"), (1, 17), SimCCGoAArch64ABI0),
             (("aarch64", "windows", "langdetect_go_go1.17.13.exe"), (1, 17), SimCCGoAArch64ABI0),
             (("aarch64", "langdetect_go_go1.18.10"), (1, 18), SimCCGoAArch64),
@@ -414,6 +505,16 @@ class TestGoCallingConventionByVersion(unittest.TestCase):
                 assert proj.go_version_range == (version, version)
                 assert default_cc_for_project(proj) is cc
                 assert type(proj.factory.cc()) is cc
+
+    def test_release_from_buildinfo_blob(self):
+        # go1.13-go1.17 blobs point at the version string; go1.10 has no blob
+        for path, version in (
+            (("x86_64", "go", "go1.16.15", "basics_stripped"), "go1.16.15"),
+            (("x86_64", "go", "go1.10.8", "basics_stripped"), None),
+        ):
+            with self.subTest(binary=os.path.join(*path)):
+                proj = angr.Project(os.path.join(test_location, *path), auto_load_libs=False)
+                assert _buildinfo_version(proj) == version
 
     def test_printfloat_takes_one_float_from_the_stack_on_arm64_go117(self):
         path = os.path.join(test_location, "aarch64", "langdetect_go_go1.17.13")
