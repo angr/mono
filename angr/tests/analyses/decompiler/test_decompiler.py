@@ -1574,7 +1574,10 @@ class TestDecompiler(unittest.TestCase):
         cfg = p.analyses[CFGFast].prep()(data_references=True, normalize=True)
         func = cfg.functions["main"]
 
-        binop_operators = {OpDescriptor(0x400A1D, 0, 0x400A27, ailment.BinaryOpKind.CmpGT): ailment.BinaryOpKind.CmpLE}
+        binop_operators = {
+            OpDescriptor(0x400A1D, 0, 0x400A27, ailment.BinaryOpKind.CmpGT, signed): ailment.BinaryOpKind.CmpLE
+            for signed in (False, True)
+        }
         return p, cfg, func, binop_operators
 
     @for_all_structuring_algos
@@ -6075,8 +6078,9 @@ class TestDecompiler(unittest.TestCase):
         d = proj.analyses[Decompiler].prep(fail_fast=True)(f, cfg=cfg.model, options=decompiler_options)
         assert d.codegen is not None and d.codegen.text is not None
         print_decompilation_result(d)
-        # should not crash, and should generate at least six switch-case contructs
-        assert d.codegen.text.count("switch") == 7
+        # should not crash, and should generate eight switch-case constructs. The four jumps after `rep movsd` with
+        # the index `edx & 3` are switches as well.
+        assert d.codegen.text.count("switch") == 8
 
     def test_decompiling_abnormal_switch_case_case3(self, decompiler_options=None):
         bin_path = os.path.join(test_location, "x86_64", "windows", "msvcr120.dll")
