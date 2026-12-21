@@ -10,14 +10,21 @@ import pyvex
 from archinfo.types import RegisterOffset
 
 from angr.analyses.analysis import AnalysesHub, Analysis
-from angr.calling_conventions import SimCC, SimRegArg, SimStackArg, default_cc_for_project, is_x87_stack_arg
+from angr.calling_conventions import (
+    GO_REGISTER_CC,
+    SimCC,
+    SimRegArg,
+    SimStackArg,
+    default_cc_for_project,
+    is_x87_stack_arg,
+)
 from angr.codenode import BlockNode
 from angr.engines.vex.lifter import VEXLifter
 from angr.knowledge_plugins.functions import Function, FunctionManager
 from angr.knowledge_plugins.functions.function import PrototypeSource
 from angr.project import Project
 from angr.rustylib.fact_collector import FactCollectorConfig, FactCollectorCore
-from angr.sim_type import SimTypeBottom, SimTypeFloat, SimTypeFunction
+from angr.sim_type import SimTypeBottom, SimTypeFloat, SimTypeFunction, SimTypeNum
 from angr.utils.bits import u2s
 from angr.utils.types import dereference_simtype_by_lib
 
@@ -25,6 +32,7 @@ from .utils import (
     fold_fp_lane_reads,
     is_sane_register_variable,
     merge_overlapping_register_spans,
+    msvc_x86_xmm_arg_regs,
     reg_arg_from_span,
 )
 
@@ -71,6 +79,11 @@ def _clobbered_reg_spans(arch: archinfo.Arch, cc: SimCC) -> list[tuple[int, int]
     fp_regs = list(cc.FP_ARG_REGS)
     if isinstance(cc.FP_RETURN_VAL, SimRegArg):
         fp_regs.append(cc.FP_RETURN_VAL.reg_name)
+    if arch.name == "X86":
+        # xmm0-7 are caller-saved in the documented x86 conventions. MSVC's whole-program custom conventions also
+        # return doubles in xmm0, which no x86 SimCC records, so a read of xmm0 after the call is the callee's
+        # result, not an argument of the caller.
+        fp_regs += [f"xmm{i}" for i in range(8)]
     spans += [arch.registers[r] for r in fp_regs if r in arch.registers]
     return spans
 
@@ -127,7 +140,11 @@ def get_fact_collector_config(project: Project) -> FactCollectorConfig:
         vex_engine=vex_engine,
         opt_level=engine._default_opt_level if isinstance(engine, VEXLifter) else 1,
         strict_block_end=engine.default_strict_block_end if isinstance(engine, VEXLifter) else False,
-        fp_arg_reg_offsets=[arch.registers[r][0] for r in cc.FP_ARG_REGS if r in arch.registers] if cc else [],
+        fp_arg_reg_offsets=[
+            arch.registers[r][0]
+            for r in [*(cc.FP_ARG_REGS if cc is not None else ()), *msvc_x86_xmm_arg_regs(project)]
+            if r in arch.registers
+        ],
         default_cc_clobbers=_clobbered_reg_spans(arch, cc) if cc is not None else None,
         caller_saved_offsets=list(_caller_saved_offsets(arch, cc)) if cc is not None else [],
         retreg_offset=retreg_offset,
@@ -213,6 +230,7 @@ class FactCollectorCallbacks:
                 ret_kind,
                 func.is_prototype_guessed_for(self._flavor),
                 func.name == "_security_check_cookie",
+                func.name == "runtime.deferreturn",
             )
         if query == _QUERY_ARGS:
             return self._callee_arg_locs(func)
@@ -222,6 +240,17 @@ class FactCollectorCallbacks:
             else _callee_proto(func, self._flavor)
         )
         assert isinstance(proto, SimTypeFunction) and proto.returnty is not None
+        # CCA may expand a two-register guess using the callee's Go result signature. Only the two
+        # registers the scan saw are evidence about a caller that returns after this call. The result remains
+        # inferred when the decompiler refines the prototype, including on a self-edge in a later CCA pass.
+        if (
+            isinstance(proto.returnty, SimTypeNum)
+            and proto.returnty.size > 2 * self._project.arch.bits
+            and type(func.calling_convention) is GO_REGISTER_CC.get(self._project.arch.name)
+            and func.uses_default_prototype_for(self._flavor)
+            and not func.is_prototype_groundtruth_for(self._flavor)
+        ):
+            return 2 * self._project.arch.bits
         return proto.returnty.with_arch(self._project.arch).size
 
     def _callee_arg_locs(
