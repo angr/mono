@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any
 
 import networkx
 
-from angr.ailment import Address, AILBlockRewriter, AILBlockViewer, BinaryOpKind, UnaryOpKind
+from angr.ailment import INVALID_ADDR, Address, AILBlockRewriter, AILBlockViewer, BinaryOpKind, UnaryOpKind
 from angr.ailment.block import Block
 from angr.ailment.expression import (
     FLOAT_OPS,
@@ -1165,10 +1165,10 @@ class AILSimplifier(Analysis):
         effective_bits_by_occurrence = walker.vvar_effective_bits.get(expr.varid)
         if effective_bits_by_occurrence:
             highest_bit = max(hi_bits for _, hi_bits in effective_bits_by_occurrence.values())
-            return highest_bit // self.project.arch.byte_width, "expr"
+            return (highest_bit + self.project.arch.byte_width - 1) // self.project.arch.byte_width, "expr"
         call_arg_bits = walker.vvar_call_arg_effective_bits.get(expr.varid)
         if call_arg_bits is not None:
-            return call_arg_bits[1] // self.project.arch.byte_width, "call-arg"
+            return (call_arg_bits[1] + self.project.arch.byte_width - 1) // self.project.arch.byte_width, "call-arg"
         if expr.varid in walker.vvars_used_as_insert_base:
             return None, "insert-base"
 
@@ -1609,7 +1609,9 @@ class AILSimplifier(Analysis):
                         and isinstance(eq.atom1, VirtualVariable)
                         and eq.atom1.was_parameter
                     ):
-                        # stack_var == parameter
+                        # An x87 argument stored as a double must survive until X87NarrowingStore can round it.
+                        if eq.atom1.bits == 80 and eq.atom0.bits == 64:
+                            continue
                         filtered_eqs.append((eq, eq.atom0, True))
                     elif (
                         isinstance(eq.atom1, Convert)
@@ -1771,6 +1773,16 @@ class AILSimplifier(Analysis):
                     def_eq_rel = DefEqRelation.DEF_IN_EQ_PRED_BLOCK
 
                 if isinstance(eq.atom0, VirtualVariable) and eq.atom0.was_stack:
+                    # VEX gives x87 registers 64 bits even when loaded from a long double. Using the rounded
+                    # stack copy in place of the still-live register would also round subsequent arithmetic.
+                    if eq.atom0.bits == 64 and isinstance(eq.atom1, VirtualVariable) and eq.atom1.was_reg:
+                        loc = the_def.codeloc
+                        assert loc.block_addr is not None and loc.stmt_idx is not None
+                        def_block = addr_and_idx_to_block[(loc.block_addr, loc.block_idx)]
+                        def_stmt = self.blocks.get(def_block, def_block).statements[loc.stmt_idx]
+                        if isinstance(def_stmt, Assignment) and def_stmt.src.bits == 80:
+                            continue
+
                     # create the replacement expression
                     if isinstance(eq.atom1, VirtualVariable) and eq.atom1.was_parameter:
                         # replacing atom0
@@ -1857,11 +1869,16 @@ class AILSimplifier(Analysis):
                     # only when all uses are determined by the same definition will we continue with the simplification
                     continue
 
-                # one more check: there can be at most one assignment in all these use locations if the expression is
-                # not going to be replaced with a parameter. the assignment can be an Assignment statement, but may also
-                # be a Store if it's a global variable (via Load) that we are replacing with
-
-                if not (isinstance(replace_with, VirtualVariable) and replace_with.was_parameter):
+                # An x87 load can feed both a store and a calculation. Both uses need the original precision,
+                # which the F64 register alone cannot express.
+                extended_load = (
+                    isinstance(replace_with, VirtualVariable)
+                    and replace_with.was_stack
+                    and replace_with.bits == 80
+                    and to_replace.was_reg
+                    and to_replace.bits == 64
+                )
+                if not extended_load and not (isinstance(replace_with, VirtualVariable) and replace_with.was_parameter):
                     assignment_ctr = 0
                     all_use_locs = {use_loc for _, use_loc in all_uses}
                     for use_loc in all_use_locs:
@@ -2697,14 +2714,14 @@ class AILSimplifier(Analysis):
                         codeloc = AILCodeLocation(block.addr, block.idx, idx, stmt.tags.get("ins_addr"))
                         if codeloc in self._assignments_to_remove:
                             # it should be removed
-                            new_statements.append(NoOp(stmt.idx, ins_addr=stmt.tags.get("ins_addr", -1)))
+                            new_statements.append(NoOp(stmt.idx, ins_addr=stmt.tags.get("ins_addr", INVALID_ADDR)))
                             simplified = True
                             continue
 
                         if self._statement_has_call_exprs(stmt) and not _is_flags_read_assignment(stmt):
                             if codeloc in self._calls_to_remove:
                                 # it has a call and must be removed
-                                new_statements.append(NoOp(stmt.idx, ins_addr=stmt.tags.get("ins_addr", -1)))
+                                new_statements.append(NoOp(stmt.idx, ins_addr=stmt.tags.get("ins_addr", INVALID_ADDR)))
                                 simplified = True
                                 continue
                             if isinstance(stmt, Assignment) and isinstance(stmt.dst, VirtualVariable):
@@ -2731,14 +2748,14 @@ class AILSimplifier(Analysis):
                                 simplified = True
                         else:
                             # no calls. remove it
-                            new_statements.append(NoOp(stmt.idx, ins_addr=stmt.tags.get("ins_addr", -1)))
+                            new_statements.append(NoOp(stmt.idx, ins_addr=stmt.tags.get("ins_addr", INVALID_ADDR)))
                             simplified = True
                             continue
                     elif isinstance(stmt, SideEffectStatement):
                         codeloc = AILCodeLocation(block.addr, block.idx, idx, stmt.tags.get("ins_addr"))
                         if codeloc in self._calls_to_remove:
                             # this call can be removed
-                            new_statements.append(NoOp(stmt.idx, ins_addr=stmt.tags.get("ins_addr", -1)))
+                            new_statements.append(NoOp(stmt.idx, ins_addr=stmt.tags.get("ins_addr", INVALID_ADDR)))
                             simplified = True
                             continue
 

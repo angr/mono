@@ -12,7 +12,7 @@ import time
 from collections import OrderedDict, defaultdict
 from collections.abc import Iterator
 from enum import Enum, unique
-from typing import TYPE_CHECKING, Any, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
 import capstone
 import cle
@@ -689,6 +689,20 @@ class CFGFast(ForwardAnalysis[CFGNode, CFGNode, CFGJob, int, object], CFGBase): 
 
     PROLOGUE_SCAN_PADDING = 64
     PRINTABLES = string.printable.replace("\x0b", "").replace("\x0c", "").encode()
+    #: How far past the end of a block `_mips_determine_function_gp` follows a $gp-setting
+    #: sequence that the block cuts short, in instructions. The sequence can be spread over the
+    #: block, which is why the whole block is read, but what a block cuts off is its last write or
+    #: two (the `addiu`, and sometimes `addu $gp, $gp, $t9`, after a `lui` in a delay slot), so a
+    #: small bound keeps a later, unrelated write out of the value.
+    MIPS_GP_CONTINUATION_INSNS = 4
+    #: How far from a function's entry `_mips_determine_function_gp` still treats a $gp-setting
+    #: sequence as that function's prologue, in instructions: `(addr - func_addr) // 4` plus the
+    #: write's index in the block. A block can run through alignment padding into the next
+    #: function's prologue, and executing that with this function's `$t9` gives a $gp belonging to
+    #: neither. A few genuine prologues lie further out; those functions get their $gp from the
+    #: caller's fallback instead.
+    MIPS_GP_PROLOGUE_INSNS = 25
+
     SPECIAL_THUNKS = {
         "AMD64": {
             bytes.fromhex("E807000000F3900FAEE8EBF9488D642408C3"): ("ret",),
@@ -1025,6 +1039,8 @@ class CFGFast(ForwardAnalysis[CFGNode, CFGNode, CFGJob, int, object], CFGBase): 
         self._go_noreturn_funcs: dict[int, str] = {}
         self._go_resuming_funcs: dict[int, str] = {}
         self._go_stack_growth_funcs: dict[int, str] = {}
+        # entry of each Go function -> its runtime.deferreturn call site, from the pclntab
+        self._go_deferreturn_sites: dict[int, int] = {}
 
         # when True, jump/call targets loaded from registered read-only regions (e.g. PE IAT slots) are
         # constant-folded at lift time and consumed in _create_jobs without invoking indirect jump resolvers
@@ -2014,6 +2030,7 @@ class CFGFast(ForwardAnalysis[CFGNode, CFGNode, CFGJob, int, object], CFGBase): 
                 len(self._go_resuming_funcs),
             )
         self._apply_go_noreturn_funcs(create=True)
+        self._go_deferreturn_sites = self._find_go_deferreturn_sites()
 
         # Initialize variables used during analysis
         self._pending_jobs: PendingJobs = PendingJobs(self.kb, self._deregister_analysis_job)
@@ -2314,16 +2331,23 @@ class CFGFast(ForwardAnalysis[CFGNode, CFGNode, CFGJob, int, object], CFGBase): 
         elif self.project.arch.name == "X86":
             func_block_count = self.kb.functions.get_func_block_count(func_addr)
 
-            # determine if the function is __alloca_probe
-            if func_block_count == 4:
+            # determine if the function is a known Windows stack probe. Match the complete basic-block byte set,
+            # rather than a symbol name, since these helpers are just as important in stripped binaries.
+            if func_block_count in {3, 4}:
                 func = self.kb.functions.get_by_addr(func_addr)  # must exist
                 block_bytes = {func.get_block(block_addr).bytes for block_addr in func.block_addrs_set}
-                if block_bytes == {
+                is_msvc_alloca_probe = block_bytes == {
                     b"-\x00\x10\x00\x00\x85\x00\xeb\xe9",
                     b";\xc8r\n",
                     b"Q\x8dL$\x04+\xc8\x1b\xc0\xf7\xd0#\xc8\x8b\xc4%\x00\xf0\xff\xff;\xc8r\n",
                     b"\x8b\xc1Y\x94\x8b\x00\x89\x04$\xc3",
-                }:
+                }
+                is_mingw_chkstk_ms = block_bytes == {
+                    b"QP=\x00\x10\x00\x00\x8dL$\x0cr\x15",
+                    b"\x81\xe9\x00\x10\x00\x00\x83\t\x00-\x00\x10\x00\x00=\x00\x10\x00\x00w\xeb",
+                    b")\xc1\x83\t\x00XY\xc3",
+                }
+                if is_msvc_alloca_probe or is_mingw_chkstk_ms:
                     func.info["is_alloca_probe"] = True
                     self.kb.functions.add_key_func_addr("alloca_probe", func_addr)
 
@@ -2705,6 +2729,14 @@ class CFGFast(ForwardAnalysis[CFGNode, CFGNode, CFGJob, int, object], CFGBase): 
             job = self._pop_pending_job(returning=False)
             if job is not None:
                 self._insert_job(job)
+                return
+
+        if self._go_deferreturn_sites:
+            jobs = self._create_go_deferreturn_jobs()
+            if jobs:
+                for job in jobs:
+                    self._insert_job(job)
+                    self._register_analysis_job(job.func_addr, job)
                 return
 
         if self._use_eh_frame:
@@ -3386,6 +3418,10 @@ class CFGFast(ForwardAnalysis[CFGNode, CFGNode, CFGJob, int, object], CFGBase): 
         self._rename_common_functions_and_symbols()
 
         CFGBase._post_analysis(self)
+
+        # every pass that decides on instruction lists has run, so normalize() splits can now stop listing the
+        # instruction they cut
+        self._drop_cut_instructions()
 
         # paged graph store: write dirty segments back so that the runtime db holds a complete copy
         self.model.graph.flush()
@@ -4799,6 +4835,66 @@ class CFGFast(ForwardAnalysis[CFGNode, CFGNode, CFGJob, int, object], CFGBase): 
             if ref.data_size == self.project.arch.bytes and is_arm_arch(self.project.arch):
                 self._process_irsb_data_ref_inlined_data(irsb_addr, ref)
 
+    def _arm_find_literal_pc_addition(self, ldr_addr: int, thumb: bool) -> int | None:
+        """
+        Position-independent ARM code loads a displacement from a literal pool and then adds pc to
+        it, so the word in the pool is not an address at all:
+
+            ldr r3, [pc, #0x328]
+            add r3, pc, r3
+
+        Disassemble forward from the load at ``ldr_addr`` and return the address of the instruction
+        that adds pc to the loaded register, or None if there is none. The scan stops at the first
+        control-flow instruction, at the first other write to the loaded register, and after 16
+        instructions.
+
+        :param ldr_addr:    Address of the pc-relative load, with the THUMB bit already cleared.
+        :param thumb:       True if the block is a THUMB block.
+        """
+
+        max_insns = 16
+        md = self.project.arch.capstone_thumb if thumb else self.project.arch.capstone  # type: ignore
+        data = self._fast_memory_load_bytes(ldr_addr, 4 * max_insns)
+        if not data:
+            return None
+        insns = list(md.disasm(bytes(data), ldr_addr, count=max_insns))
+        if not insns:
+            return None
+
+        ldr = insns[0]
+        if ldr.address != ldr_addr or ldr.id != capstone.arm.ARM_INS_LDR or len(ldr.operands) != 2:
+            return None
+        op0, op1 = ldr.operands
+        if (
+            op0.type != capstone.arm.ARM_OP_REG
+            or op1.type != capstone.arm.ARM_OP_MEM
+            or op1.mem.base != capstone.arm.ARM_REG_PC
+        ):
+            return None
+        reg_dst = op0.value.reg
+
+        for insn in insns[1:]:
+            regs_write = insn.regs_access()[1]
+            if insn.id == capstone.arm.ARM_INS_ADD:
+                ops = insn.operands
+                # add rD, pc, rD, and the two-operand THUMB form add rD, pc
+                if (
+                    len(ops) in (2, 3)
+                    and all(op.type == capstone.arm.ARM_OP_REG for op in ops)
+                    and ops[0].value.reg == reg_dst
+                    and capstone.arm.ARM_REG_PC in {op.value.reg for op in ops[1:]}
+                    and (len(ops) == 2 or reg_dst in {op.value.reg for op in ops[1:]})
+                ):
+                    return insn.address
+            if (
+                reg_dst in regs_write
+                or capstone.arm.ARM_REG_PC in regs_write
+                or insn.group(capstone.arm.ARM_GRP_JUMP)
+                or insn.group(capstone.arm.ARM_GRP_CALL)
+            ):
+                return None
+        return None
+
     def _process_irsb_data_ref_inlined_data(self, irsb_addr: int, ref):
         # ARM (and maybe a few other architectures as well) has inline pointers
         sec = self.project.loader.find_section_containing(ref.data_addr)
@@ -4808,40 +4904,48 @@ class CFGFast(ForwardAnalysis[CFGNode, CFGNode, CFGJob, int, object], CFGBase): 
             if v is None:
                 return
 
+            thumb = (irsb_addr & 1) == 1
+            pc_add_addr = None
+
             # this value can either be a pointer or an offset from the pc... we need to try them both
             # attempt 1: a direct pointer
             sec_2nd = self.project.loader.find_section_containing(v)
             if sec_2nd is not None and sec_2nd.is_readable:
-                # found it!
-                self._add_data_reference(
-                    irsb_addr,
-                    ref.stmt_idx,
-                    ref.ins_addr,
-                    v,
-                    data_size=None,
-                    data_type=MemoryDataSort.Unknown,
-                )
+                # landing inside a readable section does not make it a pointer: a displacement that
+                # is about to have pc added to it lands wherever the linker happened to put things
+                pc_add_addr = self._arm_find_literal_pc_addition(ref.ins_addr & ~1 if thumb else ref.ins_addr, thumb)
 
-                if (
-                    sec_2nd.is_executable
-                    and not self._seg_list.is_occupied(v)
-                    and v % self.project.arch.instruction_alignment == 0
-                ):
-                    if is_arm_arch(self.project.arch) and not self._arch_options.has_arm_code and v % 2 != 1:
-                        # no ARM code in this binary!
-                        return
-
-                    # create a new CFG job
-                    ce = CFGJob(
+                if pc_add_addr is None:
+                    # found it!
+                    self._add_data_reference(
+                        irsb_addr,
+                        ref.stmt_idx,
+                        ref.ins_addr,
                         v,
-                        v,
-                        "Ijk_Boring",
-                        job_type=CFGJobType.DATAREF_HINTS,
+                        data_size=None,
+                        data_type=MemoryDataSort.Unknown,
                     )
-                    self._pending_jobs.add_job(ce)
-                    self._register_analysis_job(v, ce)
 
-                return
+                    if (
+                        sec_2nd.is_executable
+                        and not self._seg_list.is_occupied(v)
+                        and v % self.project.arch.instruction_alignment == 0
+                    ):
+                        if is_arm_arch(self.project.arch) and not self._arch_options.has_arm_code and v % 2 != 1:
+                            # no ARM code in this binary!
+                            return
+
+                        # create a new CFG job
+                        ce = CFGJob(
+                            v,
+                            v,
+                            "Ijk_Boring",
+                            job_type=CFGJobType.DATAREF_HINTS,
+                        )
+                        self._pending_jobs.add_job(ce)
+                        self._register_analysis_job(v, ce)
+
+                    return
 
             # attempt 2: pc + offset
             #   ldr r3, [pc, #0x328]
@@ -4856,7 +4960,15 @@ class CFGFast(ForwardAnalysis[CFGNode, CFGNode, CFGJob, int, object], CFGBase): 
             # - For all other instructions that use labels, the value of the PC is the address of the current
             #   instruction plus 4 bytes, with bit[1] of the result cleared to 0 to make it word-aligned.
             #
-            if (irsb_addr & 1) == 1:
+            # That last rule is about instructions that take a label -- ADR and LDR (literal). The pc that
+            # `add rD, pc` adds is a plain read of R[15], which is the address of the add plus 4 in THUMB and
+            # plus 8 in ARM, with no alignment. A THUMB `add` at a 2-mod-4 address would land two bytes low if
+            # bit[1] were cleared here.
+            if pc_add_addr is not None:
+                actual_ref_ins_addr = pc_add_addr
+                v += pc_add_addr + (4 if thumb else 8)
+                v &= 0xFFFF_FFFF
+            elif thumb:
                 actual_ref_ins_addr = ref.ins_addr + 2
                 v += 4 + actual_ref_ins_addr
                 v &= 0xFFFF_FFFF_FFFF_FFFE
@@ -5727,10 +5839,11 @@ class CFGFast(ForwardAnalysis[CFGNode, CFGNode, CFGJob, int, object], CFGBase): 
                         nodes_to_remove.append(func_addr)
                         continue
 
-            if func_addr in self._function_addresses_from_symbols:
-                # the file's own symbol table names a function here, so this is not something the linear scan
-                # invented out of data. an instruction set the lifter does not implement looks exactly like data
-                # from here, and the tests below cannot tell the two apart.
+            if func_addr in self._function_addresses_from_symbols or (
+                self._start_at_entry and func_addr == self.project.entry
+            ):
+                # These starts come from the binary, not from scanning data. An instruction set the lifter does not
+                # implement looks exactly like data from here, and the tests below cannot tell the two apart.
                 continue
 
             if not (
@@ -5739,28 +5852,69 @@ class CFGFast(ForwardAnalysis[CFGNode, CFGNode, CFGJob, int, object], CFGBase): 
             ):
                 continue
 
-            if self.kb.functions.get_func_block_count(func_addr) >= BAD_FUNC_MAX_BLOCKS:
+            block_count = self.kb.functions.get_func_block_count(func_addr)
+            if block_count is None:
+                continue
+            if block_count > BAD_FUNC_MAX_BLOCKS:
+                continue
+            if block_count == BAD_FUNC_MAX_BLOCKS and func_addr in self._used_function_prologue_addrs:
                 continue
 
             func = self.kb.functions.get_by_addr(func_addr)
+            block_addrs = func.block_addrs_set
+            inspected_blocks = 0
+            has_external_data_reference = False
+            has_external_predecessor = False
+            terminal_blocks = 0
+            terminal_noncode_blocks = 0
+            terminal_nodecode_blocks = 0
+            terminal_data_block = False
             for block_addr in sorted(func.block_addrs, reverse=True):
                 cfg_node = self.model.get_any_node(block_addr)
                 if cfg_node is not None and cfg_node.size > 0:
+                    cfg_node_addr = cast(int, cfg_node.addr)
+                    inspected_blocks += 1
+                    if block_count == BAD_FUNC_MAX_BLOCKS and any(
+                        predecessor.addr not in block_addrs for predecessor in self.model.graph.predecessors(cfg_node)
+                    ):
+                        has_external_predecessor = True
+                    if block_count == BAD_FUNC_MAX_BLOCKS:
+                        for xref in self.kb.xrefs.get_xrefs_by_dst_region(
+                            cfg_node_addr, cfg_node_addr + cfg_node.size - 1
+                        ):
+                            if (
+                                xref.dst is not None
+                                and cfg_node_addr <= xref.dst < cfg_node_addr + cfg_node.size
+                                and xref.block_addr is not None
+                                and xref.block_addr not in block_addrs
+                            ):
+                                has_external_data_reference = True
+                                break
                     out_degree = self.model.graph.out_degree[cfg_node]
                     # is it jumping to data?
                     if out_degree == 0:
+                        terminal_blocks += 1
+                        terminal_is_noncode = False
                         # might be size-limited during CFGNode generation; check the location after the end of the block
-                        block_end = cfg_node.addr + cfg_node.size
+                        block_end = cfg_node_addr + cfg_node.size
                         if block_end in self.memory_data:
                             md = self.memory_data[block_end]
                             if md.size and md.sort not in {MemoryDataSort.Unknown, MemoryDataSort.Unspecified, None}:
-                                full_funcs_to_remove.append(func_addr)
-                                break
+                                terminal_is_noncode = True
+                                terminal_data_block = True
                         if self._seg_list.occupied_by_sort(block_end) == "nodecode":
+                            terminal_is_noncode = True
+                        if terminal_is_noncode:
+                            terminal_noncode_blocks += 1
+                        if block_count == BAD_FUNC_MAX_BLOCKS:
+                            block = self._lift(block_addr)
+                            if block.vex.jumpkind == "Ijk_NoDecode":
+                                terminal_nodecode_blocks += 1
+                        if block_count < BAD_FUNC_MAX_BLOCKS and terminal_is_noncode:
                             full_funcs_to_remove.append(func_addr)
                             break
 
-                    if out_degree < 2:
+                    if block_count < BAD_FUNC_MAX_BLOCKS and out_degree < 2:
                         block = self._lift(block_addr)
                         if block.vex.jumpkind == "Ijk_NoDecode":
                             l.debug(
@@ -5770,6 +5924,20 @@ class CFGFast(ForwardAnalysis[CFGNode, CFGNode, CFGJob, int, object], CFGBase): 
                             break
                 # TODO: Handle Ijk_Privileged in user-space binaries
                 # TODO: Include conditional jumps that jump to data
+            else:
+                # Four blocks are large enough that decode failures alone are ambiguous. Require an outside data
+                # reference, no outside control-flow predecessor, and corroborating non-code boundaries at every exit.
+                if (
+                    block_count == BAD_FUNC_MAX_BLOCKS
+                    and inspected_blocks == block_count
+                    and has_external_data_reference
+                    and not has_external_predecessor
+                    and terminal_blocks >= 2
+                    and terminal_noncode_blocks == terminal_blocks
+                    and terminal_nodecode_blocks == terminal_blocks
+                    and terminal_data_block
+                ):
+                    full_funcs_to_remove.append(func_addr)
 
         for func_addr in full_funcs_to_remove:
             func = self.kb.functions.get_by_addr(func_addr)
@@ -7314,60 +7482,126 @@ class CFGFast(ForwardAnalysis[CFGNode, CFGNode, CFGJob, int, object], CFGBase): 
                 self._traced_addresses.discard(assumption.addr)
 
     def _mips_determine_function_gp(self, addr: int, irsb: pyvex.IRSB, func_addr: int) -> int | None:
-        # check if gp is being written to
-        last_gp_setting_insn_id = None
-        insn_ctr = 0
+        """Recover this function's $gp by executing the prologue instructions that set it.
+
+        Returns only a value the prologue finished computing, and None otherwise:
+
+        * $gp starts unconstrained, so a value that still depends on the incoming $gp
+          (`daddiu $gp, $gp, imm` with no `lui`) stays symbolic and is declined;
+        * a sequence the block cuts short -- `lui $gp` in a branch delay slot, its `addiu` in the
+          next block -- is followed a few instructions into whichever successor continues it;
+        * writes too far from the entry to be its prologue are declined (`MIPS_GP_PROLOGUE_INSNS`);
+        * a $gp read out of memory does not count.
+        """
+        gp_offset = self.project.arch.registers["gp"][0]
 
         if not irsb.statements:
             # Get an IRSB with statements
             irsb = self.project.factory.block(irsb.addr, size=irsb.size, opt_level=1, cross_insn_opt=False).vex
 
-        # the lui/daddu/daddiu sequence may be interleaved with other prologue instructions, so scan the whole block
-        insn_addr = irsb.addr
-        last_gp_setting_insn_addr = None
-        for stmt in irsb.statements:
-            if isinstance(stmt, pyvex.IRStmt.IMark):
-                insn_ctr += 1
-                insn_addr = stmt.addr
-            elif isinstance(stmt, pyvex.IRStmt.Put) and stmt.offset == self.project.arch.registers["gp"][0]:
-                last_gp_setting_insn_id = insn_ctr
-                last_gp_setting_insn_addr = insn_addr
+        def gp_writes(block: pyvex.IRSB) -> tuple[set[int], int]:
+            """Which instructions of the block compute $gp, 1-based, and how many it has. The
+            sequence may be interleaved with other prologue instructions, so every write counts
+            except one whose value came out of memory."""
+            writes: set[int] = set()
+            loaded: set[int] = set()  # temporaries holding something read out of memory
+            insn_ctr = 0
+            for stmt in block.statements:
+                if isinstance(stmt, pyvex.IRStmt.IMark):
+                    insn_ctr += 1
+                elif isinstance(stmt, pyvex.IRStmt.WrTmp):
+                    if isinstance(stmt.data, pyvex.IRExpr.Load) or any(
+                        isinstance(e, pyvex.IRExpr.RdTmp) and e.tmp in loaded for e in stmt.data.child_expressions
+                    ):
+                        loaded.add(stmt.tmp)
+                elif isinstance(stmt, pyvex.IRStmt.LoadG):
+                    loaded.add(stmt.dst)
+                elif (
+                    isinstance(stmt, pyvex.IRStmt.Put)
+                    and stmt.offset == gp_offset
+                    and not (isinstance(stmt.data, pyvex.IRExpr.RdTmp) and stmt.data.tmp in loaded)
+                ):
+                    writes.add(insn_ctr)
+            return writes, insn_ctr
 
-        if last_gp_setting_insn_id is None or last_gp_setting_insn_addr is None:
+        def run(start: int, num_inst: int, gp_in: int | None) -> tuple[int | None, int]:
+            """Execute `num_inst` instructions from `start`: $gp afterwards (None if it is not
+            concrete) and the address where execution stopped."""
+            state = self.project.factory.blank_state(
+                addr=start,
+                mode="fastpath",
+                remove_options=o.refs,
+                add_options={
+                    o.NO_CROSS_INSN_OPT,
+                    o.SYMBOL_FILL_UNCONSTRAINED_REGISTERS,
+                    o.SYMBOL_FILL_UNCONSTRAINED_MEMORY,
+                },
+            )
+            state.regs._t9 = func_addr
+            if gp_in is not None:
+                state.regs._gp = gp_in
+            try:
+                succ = self.project.factory.successors(state, num_inst=num_inst)
+            except SimIRSBNoDecodeError:
+                return None, start
+            if not succ.flat_successors:
+                return None, start
+            gp = succ.flat_successors[0].regs._gp
+            return (None if gp.symbolic else gp.concrete_value), start + succ.artifacts.get("irsb_size", 0)
+
+        writes, insn_count = gp_writes(irsb)
+        if not writes:
             return None
-        # a block that ends right after lui only yields the upper half of $gp
-        insns = self.project.factory.block(last_gp_setting_insn_addr, size=4).capstone.insns
-        if insns and insns[0].mnemonic == "lui":
+        # Bound the distance from the entry rather than into the block (the caller guarantees
+        # `addr >= func_addr`), and take all of the sequence or none of it: keeping the writes in
+        # reach and dropping the rest is how a half-built value comes back.
+        if (addr - func_addr) // 4 + max(writes) > self.MIPS_GP_PROLOGUE_INSNS:
+            return None
+        # one past the write: VEX folds a branch and its delay slot into one IMark, so asking for
+        # exactly the write's instruction stops before the delay slot's effects
+        gp_value, end = run(addr, max(writes) + 1, None)
+        if gp_value is None:
             return None
 
-        # Prudently search for $gp values
-        state = self.project.factory.blank_state(
-            addr=addr,
-            mode="fastpath",
-            remove_options=o.refs,
-            add_options={
-                o.NO_CROSS_INSN_OPT,
-                o.SYMBOL_FILL_UNCONSTRAINED_REGISTERS,
-                o.SYMBOL_FILL_UNCONSTRAINED_MEMORY,
-            },
-        )
-        state.regs._t9 = func_addr
-        state.regs._gp = 0xFFFFFFFF
-        try:
-            succ = self.project.factory.successors(state, num_inst=last_gp_setting_insn_id + 1)
-        except SimIRSBNoDecodeError:
-            # if last_gp_setting_insn_id is the last instruction, a SimIRSBNoDecodeError will be raised since
-            # there is no instruction left in the current block
-            return None
+        # The sequence ran to the end of the block, so it may be cut in half: `lui $gp` in a
+        # branch delay slot leaves its `addiu` on one of the two paths -- the fall-through in
+        # `deregister_tm_clones`, the taken path in `frame_dummy`. The branch may be taken, so there
+        # is no successor state to step: execute the continuation from where execution stopped and
+        # from each constant branch target, with the value computed so far, and only while it writes
+        # $gp within the instructions left in the budget, which is what makes it part of the same
+        # sequence. Never start inside anything already executed: when the block does not end in a
+        # branch, the instruction after it has already run, and a trap exit can point back into the
+        # block, so running either again adds the same part of $gp twice.
+        budget = self.MIPS_GP_CONTINUATION_INSNS
+        ran_to_block_end = max(writes) == insn_count
+        executed = [(addr, max(end, addr + irsb.size))]
+        while ran_to_block_end and budget > 0:
+            candidates = [end, *sorted(irsb.constant_jump_targets)]
+            ran_to_block_end = False
+            for cont_addr in candidates:
+                if any(lo <= cont_addr < hi for lo, hi in executed) or not self._addr_in_exec_memory_regions(cont_addr):
+                    continue
+                try:
+                    nxt = self._lift(cont_addr).vex
+                except SimIRSBNoDecodeError:
+                    continue
+                if not nxt.statements or not nxt.size:
+                    continue
+                nxt_writes, nxt_count = gp_writes(nxt)
+                nxt_writes = {i for i in nxt_writes if i <= budget}
+                if not nxt_writes:
+                    continue
+                continued, cont_end = run(cont_addr, max(nxt_writes) + 1, gp_value)
+                if continued is None or continued == gp_value:
+                    continue
+                gp_value, end = continued, cont_end
+                executed.append((cont_addr, cont_end))
+                budget -= max(nxt_writes)
+                ran_to_block_end = max(nxt_writes) == nxt_count
+                irsb = nxt
+                break
 
-        if not succ.flat_successors:
-            return None
-
-        state = succ.flat_successors[0]
-        gp = state.regs._gp
-        if not gp.symbolic and state.solver.is_false(gp == 0xFFFFFFFF):
-            return gp.concrete_value
-        return None
+        return gp_value
 
     def _find_thunks(self):
         if self.project.arch.name not in self.SPECIAL_THUNKS:
@@ -7384,6 +7618,60 @@ class CFGFast(ForwardAnalysis[CFGNode, CFGNode, CFGJob, int, object], CFGBase): 
         # LanguageDetector is the authority, but it costs seconds on binaries with large symbol
         # tables, so only consult it once a cheap marker suggests Go.
         return has_go_hint(self.project) and "go" in self.project.languages()
+
+    def _find_go_deferreturn_sites(self) -> dict[int, int]:
+        """
+        Map the entry of every Go function that has a runtime.deferreturn call site, as its pclntab record gives it,
+        to that call site.
+        """
+        sites = {}
+        for obj in self.project.loader.all_objects:
+            tab = getattr(obj, "gopclntab", None)
+            if tab is None:
+                continue
+            for func in tab.functions:
+                if not 0 < func.deferreturn < func.size:
+                    continue
+                entry = AT.from_lva(func.addr, obj).to_mva()
+                site = entry + func.deferreturn
+                if self._inside_regions(entry) and self._inside_regions(site):
+                    sites[entry] = site
+        return sites
+
+    def _create_go_deferreturn_jobs(self) -> list[CFGJob]:
+        """
+        Attach every runtime.deferreturn call site that no branch has reached to its Go function.
+
+        When a deferred call recovers a panic, the Go runtime resumes the panicking frame at this call. If all of a
+        function's defers are open-coded, nothing in the function branches there, and the complete scan would make the
+        code a function of its own. Each such site gets an exception edge from the function's last call before it,
+        other than a stack-growth call; after a call in the body the stack pointer is the one the site runs with.
+        """
+        jobs = []
+        sites, self._go_deferreturn_sites = self._go_deferreturn_sites, {}
+        for entry, site in sites.items():
+            # a site that decoded code already covers is reached, possibly inside a block that starts at the nop
+            # before it
+            if self._seg_list.is_occupied(site) or not self.kb.functions.contains_addr(entry):
+                continue
+            func = self.kb.functions.get_by_addr(entry)
+            callsites = [
+                addr
+                for addr in func.get_call_sites()
+                if addr < site and func.get_call_target(addr) not in self._go_stack_growth_funcs
+            ]
+            if not callsites:
+                continue
+            src_addr = max(callsites)
+            src_node = self.model.get_any_node(src_addr)
+            if src_node is None or src_node.function_address != entry or not src_node.instruction_addrs:
+                continue
+            ins_addr = src_node.instruction_addrs[-1]
+            assert isinstance(ins_addr, int)
+            jobs += self._create_jobs(
+                site, "Ijk_Exception", entry, None, src_addr, src_node, ins_addr, DEFAULT_STATEMENT, None
+            )
+        return jobs
 
     def _apply_go_noreturn_funcs(self, create: bool = False) -> None:
         """
