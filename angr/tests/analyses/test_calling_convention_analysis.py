@@ -73,6 +73,29 @@ def _reg_names(locs: list[SimFunctionArgument]) -> list[str]:
     return names
 
 
+def _callsite_arg_count(
+    binary: tuple[str, str], func_addr: int, block_addr: int, insn_addr: int, window: int, include_plt: bool = False
+) -> int:
+    proj, _ = load_project_with_scoped_cfg(
+        os.path.join(test_location, *binary),
+        func_addr,
+        window=window,
+        expand_call_tree=False,
+        include_plt=include_plt,
+        run_ccc=False,
+        project_kwargs={"auto_load_libs": False},
+    )
+    cca = proj.analyses.CallingConvention(
+        None,
+        analyze_callsites=True,
+        caller_func_addr=func_addr,
+        callsite_block_addr=block_addr,
+        callsite_insn_addr=insn_addr,
+    )
+    assert cca.prototype is not None
+    return len(cca.prototype.args)
+
+
 # pylint: disable=missing-class-docstring
 # pylint: disable=no-self-use
 class TestCallingConventionAnalysis(unittest.TestCase):
@@ -1139,6 +1162,27 @@ class TestCallingConventionAnalysis(unittest.TestCase):
         proto = proj.kb.functions[func_addr].prototype
         assert proto is not None
         assert len(proto.args) == 1
+
+    def test_callsite_arguments_in_mips_delay_slots(self):
+        # addiu $a1, $zero, 0x30; jalr $t9; move $a0, $s1 calls strchr
+        assert _callsite_arg_count(("mips", "dir"), 0x4178E0, 0x4178E0, 0x4178E8, 0x100, include_plt=True) == 2
+        # move $a1, $s1; jalr $t9; move $a0, $s0
+        assert _callsite_arg_count(("mips", "busybox"), 0x44A68C, 0x44A708, 0x44A71C, 0x200) == 2
+        # bal 0x402690; daddiu $a0, $s1, 6
+        assert _callsite_arg_count(("mips64", "ld.so.1"), 0x402EA8, 0x405CB0, 0x405CB8, 0x3200) == 1
+        # the delay slot stores the fifth argument with sw $v0, 0x10($sp)
+        assert _callsite_arg_count(("mipsel", "busybox"), 0x462564, 0x4632E8, 0x46330C, 0x1000) == 5
+
+    def test_callsite_arguments_are_not_inherited_from_the_preceding_call(self):
+        # abort is called after a call with four arguments
+        assert (
+            _callsite_arg_count(("mips64", "true"), 0x120002450, 0x1200024B0, 0x1200024B8, 0x100, include_plt=True) == 0
+        )
+        assert _callsite_arg_count(("mips", "dir"), 0x417440, 0x4174A0, 0x4174A8, 0x100, include_plt=True) == 0
+        # sync is called after a call with one argument
+        assert _callsite_arg_count(("mipsel", "busybox"), 0x4506DC, 0x450700, 0x450708, 0x100, include_plt=True) == 0
+        # mov w19, w0; bl 0x413210 after a call with five arguments
+        assert _callsite_arg_count(("aarch64", "ld-linux-aarch64.so.1"), 0x410BC4, 0x410C7C, 0x410C80, 0x200) == 1
 
 
 if __name__ == "__main__":

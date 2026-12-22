@@ -3,9 +3,9 @@
   "components": {
     "angr": {
       "upstream": "https://github.com/angr/angr",
-      "commit": "516d07d14122fd64801a98dbe7f4fa6e829b855a",
-      "committed_at": "2026-12-21T13:30:26-07:00",
-      "subject": "[pre-commit.ci] pre-commit autoupdate (#8172)",
+      "commit": "ac560a916741073ed1bf221aa62c3dccc28c8dc9",
+      "committed_at": "2026-12-22T11:51:45-07:00",
+      "subject": "CFGFast: Do not decide that a function returns by the code behind an undecided call. (#8195)",
       "excluded": [],
       "sibling_sources_repointed_at_workspace": [
         "archinfo",
@@ -103,9 +103,9 @@
     },
     "pyvex": {
       "upstream": "https://github.com/angr/pyvex",
-      "commit": "c9aafdd3ca468a325c0b0faa31905f059ecc1624",
-      "committed_at": "2026-12-21T13:30:23-07:00",
-      "subject": "[pre-commit.ci] pre-commit autoupdate (#631)",
+      "commit": "80cb192bd199372035ae88908ac6ba5a82ebfea5",
+      "committed_at": "2026-12-22T02:17:25-07:00",
+      "subject": "IRSB: Update the instruction addresses in extend(). (#635)",
       "excluded": [
         ".gitmodules"
       ],
@@ -123,13 +123,13 @@
       "sibling_sources_repointed_at_workspace": []
     }
   },
-  "imported_at": "2026-12-21T22:32:16+00:00",
+  "imported_at": "2026-12-22T22:32:19+00:00",
   "fixtures": {
     "binaries": {
       "upstream": "https://github.com/angr/binaries",
-      "commit": "8fc38fc603639debd9d174ab44056dc46746e193",
-      "committed_at": "2026-12-21T08:23:23Z",
-      "subject": "Add a binary with jump tables whose bases are loaded far from the jumps.",
+      "commit": "1e7ed7fb6f68af110ccdd0ab54d6abed59a73142",
+      "committed_at": "2026-12-22T05:07:35Z",
+      "subject": "Add stripped DecBench diffutils cmp (O2, no inlining) and coreutils uname (O2) for decompiler idiom tests.",
       "excluded": [],
       "sibling_sources_repointed_at_workspace": []
     }

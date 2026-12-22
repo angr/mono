@@ -16,11 +16,13 @@ from .const_derefs import ConstantDereferencesSimplifier
 from .const_prop_reverter import ConstPropOptReverter
 from .cross_jump_reverter import CrossJumpReverter
 from .deadblock_remover import DeadblockRemover
+from .defortify_calls import DefortifyCalls
 from .determine_load_sizes import DetermineLoadSizes
 from .div_simplifier import DivSimplifier
 from .duplication_reverter import DuplicationReverter
 from .eager_std_string_concatenation import EagerStdStringConcatenationPass
 from .eager_std_string_eval import EagerStdStringEvalPass
+from .exclusive_access_loop import ExclusiveAccessLoopSimplifier
 from .expr_op_swapper import ExprOpSwapper
 from .flip_boolean_cmp import FlipBooleanCmp
 from .float128_pair_coalescer import Float128PairCoalescer
@@ -39,6 +41,7 @@ from .ite_simplifier import ITESimplifier
 from .known_pattern_outliner import KnownPatternOutliner
 from .loop_condition_mse_rewriter import LoopConditionMSERewriter
 from .lowered_switch_simplifier import LoweredSwitchSimplifier
+from .memset_loop_simplifier import MemsetLoopSimplifier
 from .mips_gp_setting_simplifier import MipsGpSettingSimplifier
 from .mod_simplifier import ModSimplifier
 from .nan_guard_remover import NaNGuardRemover
@@ -47,6 +50,7 @@ from .pattern_outliner import PatternOutliner
 from .peephole_simplifier import PostStructuringPeepholeOptimizationPass
 from .register_save_area_simplifier import RegisterSaveAreaSimplifier
 from .register_save_area_simplifier_adv import RegisterSaveAreaSimplifierAdvanced
+from .rep_string_simplifier import RepStringSimplifier
 from .ret_addr_save_simplifier import RetAddrSaveSimplifier
 from .ret_deduplicator import ReturnDeduplicator
 from .return_duplicator_high import ReturnDuplicatorHigh
@@ -114,8 +118,12 @@ ALL_OPTIMIZATION_PASSES = [
     CmpFValueLowering,
     RegisterSaveAreaSimplifierAdvanced,
     InlinedStrlenSimplifier,
+    RepStringSimplifier,
+    MemsetLoopSimplifier,
+    DefortifyCalls,
     X87FpremLoopSimplifier,
     X87StatusWordSimplifier,
+    ExclusiveAccessLoopSimplifier,
     FpNegation,
     Float128PairCoalescer,
     KnownPatternOutliner,
@@ -177,9 +185,11 @@ __all__ = (
     "ConstantDereferencesSimplifier",
     "CrossJumpReverter",
     "DeadblockRemover",
+    "DefortifyCalls",
     "DivSimplifier",
     "DuplicationReverter",
     "EagerStdStringConcatenationPass",
+    "ExclusiveAccessLoopSimplifier",
     "ExprOpSwapper",
     "FlipBooleanCmp",
     "Float128PairCoalescer",
@@ -202,6 +212,7 @@ __all__ = (
     "KnownPatternOutliner",
     "LoopConditionMSERewriter",
     "LoweredSwitchSimplifier",
+    "MemsetLoopSimplifier",
     "MipsGpSettingSimplifier",
     "ModSimplifier",
     "NaNGuardRemover",
@@ -209,6 +220,7 @@ __all__ = (
     "PatternOutliner",
     "RegisterSaveAreaSimplifier",
     "RegisterSaveAreaSimplifierAdvanced",
+    "RepStringSimplifier",
     "RetAddrSaveSimplifier",
     "ReturnDeduplicator",
     "ReturnDuplicatorHigh",

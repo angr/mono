@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import bisect
+import heapq
 import itertools
 import logging
 import math
@@ -191,6 +192,10 @@ class PendingJobs:
 
     def __init__(self, kb, deregister_job_callback):
         self._jobs = OrderedDict()  # A mapping between function addresses and lists of pending jobs
+        self._job_order: dict = {}  # The order in which the function addresses were added to `self._jobs`
+        # A heap of returning functions with pending jobs. The function that was added last comes first.
+        self._returning_function_queue: list[tuple] = []
+        self._next_order = 0
         self._kb = kb
         self._deregister_job_callback = deregister_job_callback
 
@@ -223,8 +228,15 @@ class PendingJobs:
         func_addr = job.returning_source
         if func_addr not in self._jobs:
             self._jobs[func_addr] = []
+            self._job_order[func_addr] = self._next_order
+            self._next_order += 1
+            if func_addr in self._returning_functions:
+                self._enqueue_returning_function(func_addr)
         self._jobs[func_addr].append(job)
         self._job_count += 1
+
+    def _enqueue_returning_function(self, func_addr):
+        heapq.heappush(self._returning_function_queue, (-self._job_order[func_addr], func_addr))
 
     def all_jobs(self):
         """
@@ -239,8 +251,8 @@ class PendingJobs:
         """
         Pop a job from the pending jobs list.
 
-        When returning == True, we prioritize the jobs whose functions are known to be returning (function.returning is
-        True). As an optimization, we are sorting the pending jobs list according to job.function.returning.
+        When returning == True, we only pop the jobs whose functions are known to be returning (function.returning is
+        True).
 
         :param bool returning: Only pop a pending job if the corresponding function returns.
         :return: A pending job if we can find one, or None if we cannot find any that satisfies the requirement.
@@ -257,11 +269,12 @@ class PendingJobs:
                 return self._pop_job(None)
             return self._pop_job(next(reversed(self._jobs.keys())))
 
-        # Prioritize returning functions
-        for func_addr in reversed(self._jobs):
-            if func_addr not in self._returning_functions:
-                continue
-            return self._pop_job(func_addr)
+        while self._returning_function_queue:
+            order, func_addr = self._returning_function_queue[0]
+            if func_addr in self._jobs and self._job_order[func_addr] == -order:
+                return self._pop_job(func_addr)
+            # All pending jobs of this function have been popped or removed
+            heapq.heappop(self._returning_function_queue)
 
         return None
 
@@ -320,7 +333,10 @@ class PendingJobs:
         :return:              None
         """
 
-        self._returning_functions.add(func_addr)
+        if func_addr not in self._returning_functions:
+            self._returning_functions.add(func_addr)
+            if func_addr in self._jobs:
+                self._enqueue_returning_function(func_addr)
         self._updated_functions.add(func_addr)
 
     def add_nonreturning_function(self, func_addr):
@@ -722,7 +738,6 @@ class CFGFast(ForwardAnalysis[CFGNode, CFGNode, CFGJob, int, object], CFGBase): 
         nodecode_threshold=0.6,
         nodecode_step=16483,
         repeating_byte_run_threshold=64,
-        check_funcret_max_job=500,
         indirect_calls_always_return: bool | None = None,
         jumptable_resolver_resolves_calls: bool | None = None,
         retedges: bool = False,
@@ -796,12 +811,6 @@ class CFGFast(ForwardAnalysis[CFGNode, CFGNode, CFGJob, int, object], CFGBase): 
                                         0x91 is `xchg ecx, eax` on x86), so linear disassembly would otherwise walk
                                         through them forever. Runs of the architecture's nop byte are exempt because
                                         execution really does flow through them. Set it to 0 to disable the check.
-        :param check_funcret_max_job:   When popping return-site jobs out of the job queue, angr will prioritize jobs
-                                        for which the callee is known to return. This check may be slow when there are
-                                        a large amount of jobs in different caller functions, and this situation often
-                                        occurs in obfuscated binaries where many functions never return. This parameter
-                                        acts as a threshold to disable this check when the number of jobs in the queue
-                                        exceeds this threshold.
         :param int start:               (Deprecated) The beginning address of CFG recovery.
         :param int end:                 (Deprecated) The end address of CFG recovery.
         :param CFGArchOptions arch_options: Architecture-specific options.
@@ -958,7 +967,6 @@ class CFGFast(ForwardAnalysis[CFGNode, CFGNode, CFGJob, int, object], CFGBase): 
         self._ibt_marker: bytes | None = {"AMD64": b"\xf3\x0f\x1e\xfa", "X86": b"\xf3\x0f\x1e\xfb"}.get(
             self.project.arch.name
         )
-        self._check_funcret_max_job = check_funcret_max_job
         self._retedges = retedges
 
         self._nodecode_window_size = nodecode_window_size
@@ -1076,6 +1084,8 @@ class CFGFast(ForwardAnalysis[CFGNode, CFGNode, CFGJob, int, object], CFGBase): 
         #
         self._pending_jobs = None  # type: ignore
         self._traced_addresses = None  # type: ignore
+        # The known call targets of each indirect call block whose call target depends on its predecessors
+        self._predecessor_dependent_calls: dict[int, set[int]] = {}
         self._function_returns: defaultdict[int, set] = None  # type: ignore
         self._function_exits = None  # type: ignore
         self._gp_value: int | None = None
@@ -1614,6 +1624,7 @@ class CFGFast(ForwardAnalysis[CFGNode, CFGNode, CFGJob, int, object], CFGBase): 
             return None
 
         start_addr = next_addr
+        instr_alignment = self.project.arch.instruction_alignment or 1
 
         while True:
             pointer_length, string_length, cc_length = 0, 0, 0
@@ -1728,6 +1739,8 @@ class CFGFast(ForwardAnalysis[CFGNode, CFGNode, CFGJob, int, object], CFGBase): 
                 break
 
             zeros_length = self._scan_for_repeating_bytes(start_addr, 0x00)
+            # Zero padding fills whole instruction words, so we leave a partly-zero word to the decoder
+            zeros_length -= min(zeros_length, (start_addr + zeros_length) % instr_alignment)
             if zeros_length:
                 matched_something = True
                 self._seg_list.occupy(start_addr, zeros_length, "alignment")
@@ -1756,9 +1769,6 @@ class CFGFast(ForwardAnalysis[CFGNode, CFGNode, CFGJob, int, object], CFGBase): 
                 # umm now it's probably code
                 break
 
-        instr_alignment = self.project.arch.instruction_alignment
-        if not instr_alignment:
-            instr_alignment = 1
         if start_addr % instr_alignment > 0:
             # occupy those few bytes
             size = instr_alignment - (start_addr % instr_alignment)
@@ -2008,6 +2018,7 @@ class CFGFast(ForwardAnalysis[CFGNode, CFGNode, CFGJob, int, object], CFGBase): 
         # Initialize variables used during analysis
         self._pending_jobs: PendingJobs = PendingJobs(self.kb, self._deregister_analysis_job)
         self._traced_addresses: set[int] = set(self.model.node_addrs)
+        self._predecessor_dependent_calls = {}
         self._function_returns = defaultdict(set)
 
         # Populate known objects in segment tracker
@@ -2139,6 +2150,9 @@ class CFGFast(ForwardAnalysis[CFGNode, CFGNode, CFGJob, int, object], CFGBase): 
         if not self._inside_regions(job.addr):
             obj = self.project.loader.find_object_containing(job.addr)
             if obj is not None and isinstance(obj, self._cle_pseudo_objects):
+                pass
+            elif obj is None and self.project.is_hooked(job.addr):
+                # The kernel user helpers of ARM Linux are hooked, but they are not in any loaded object
                 pass
             else:
                 # it's outside permitted regions. skip.
@@ -3262,6 +3276,9 @@ class CFGFast(ForwardAnalysis[CFGNode, CFGNode, CFGJob, int, object], CFGBase): 
             self._remove_conflicting_arm_thumb_blocks()
             self._remove_redundant_overlapping_blocks(function_alignment=4, is_arm=True)
 
+        # The targets of merged jump tables may include blocks that we removed above
+        self._prune_taken_jump_targets()
+
         self._updated_nonreturning_functions = set()
 
         # Propagate special metadata from key functions to trivial jump thunks that target them.
@@ -3378,6 +3395,7 @@ class CFGFast(ForwardAnalysis[CFGNode, CFGNode, CFGJob, int, object], CFGBase): 
 
         # Clean up
         self._traced_addresses = None  # type: ignore
+        self._predecessor_dependent_calls = {}
         self._lifter_deregister_readonly_regions()
         self._function_returns = None
 
@@ -3897,8 +3915,16 @@ class CFGFast(ForwardAnalysis[CFGNode, CFGNode, CFGJob, int, object], CFGBase): 
         # determined to be returning, we update the newly created function's returning status here.
         # this is still a hack. the complete solution is to record this situation and account for it when CFGBase
         # analyzes the returning status of each function. we will cross that bridge when we encounter such cases.
+        #
+        # We do not copy the status when we follow a return site whose callee is not known to return.
+        behind_undecided_call = cfg_job.jumpkind == "Ijk_FakeRet" and (
+            cfg_job.returning_source is None
+            or not self.functions.contains_addr(cfg_job.returning_source)
+            or self.functions.get_by_addr(cfg_job.returning_source, meta_only=True).returning is not True
+        )
         if (
             current_func_addr != function_addr
+            and not behind_undecided_call
             and self.kb.functions[function_addr].returning is not None
             and self.kb.functions.contains_addr(current_func_addr)
         ):
@@ -3910,6 +3936,9 @@ class CFGFast(ForwardAnalysis[CFGNode, CFGNode, CFGJob, int, object], CFGBase): 
         real_addr = get_real_address_if_arm(self.project.arch, addr)
         if real_addr in self._traced_addresses:
             # the address has been traced before
+            if cfg_job.jumpkind == "Ijk_Boring" and addr in self._predecessor_dependent_calls:
+                # The new predecessor may bring a new call target
+                return self._predecessor_dependent_call_resolve_again(cfg_node, function_addr)
             return []
         # Mark the address as traced
         self._traced_addresses.add(real_addr)
@@ -4020,6 +4049,68 @@ class CFGFast(ForwardAnalysis[CFGNode, CFGNode, CFGJob, int, object], CFGBase): 
                         self._decoding_assumption_relations.add_edge(real_addr, job.addr & 0xFFFF_FFFE)
 
         return entries
+
+    def _call_target_depends_on_predecessors(self, irsb: pyvex.IRSB) -> bool:
+        """
+        Test if the call target of a block is derived from the value that a register has at the start of the block.
+        We do not follow sp or the MIPS gp register.
+
+        :return: True if the call target is derived from the value of a register at the start of the block. False
+                 otherwise.
+        """
+        if not isinstance(irsb.next, pyvex.IRExpr.RdTmp):
+            return False
+        ignored_regs = {self.project.arch.sp_offset}
+        if self.project.arch.name in {"MIPS32", "MIPS64"}:
+            ignored_regs.add(self.project.arch.registers["gp"][0])
+        written_regs: set[int] = set()
+        derived_regs: set[int] = set()
+        derived_tmps: set[int] = set()
+        for stmt in irsb.statements:
+            if isinstance(stmt, pyvex.IRStmt.Put):
+                written_regs.add(stmt.offset)
+                if (
+                    isinstance(stmt.data, pyvex.IRExpr.RdTmp)
+                    and stmt.data.tmp in derived_tmps
+                    and stmt.offset not in ignored_regs
+                ):
+                    derived_regs.add(stmt.offset)
+                else:
+                    derived_regs.discard(stmt.offset)
+            elif isinstance(stmt, pyvex.IRStmt.WrTmp):
+                data = stmt.data
+                if isinstance(data, pyvex.IRExpr.Get):
+                    if data.offset in derived_regs or (
+                        data.offset not in written_regs and data.offset not in ignored_regs
+                    ):
+                        derived_tmps.add(stmt.tmp)
+                elif any(
+                    isinstance(e, pyvex.IRExpr.RdTmp) and e.tmp in derived_tmps for e in (data, *data.child_expressions)
+                ):
+                    derived_tmps.add(stmt.tmp)
+        return irsb.next.tmp in derived_tmps
+
+    def _predecessor_dependent_call_resolve_again(self, cfg_node: CFGNode, function_addr: int) -> list[CFGJob]:
+        """
+        Resolve an indirect call again after a new predecessor of the call block is found, and create jobs for the new
+        call targets.
+        """
+        addr = cfg_node.addr
+        irsb = self._lift(addr, size=cfg_node.size).vex
+        resolved, targets = self._resolve_indirect_jump_timelessly(addr, irsb, function_addr, "Ijk_Call")
+        if not resolved:
+            return []
+        known_targets = self._predecessor_dependent_calls[addr]
+        ins_addr = block_branch_ins_addr(irsb.instruction_addresses, irsb.addr, irsb.size, self.project.arch)
+        jobs: list[CFGJob] = []
+        for target in targets:
+            if target in known_targets:
+                continue
+            known_targets.add(target)
+            jobs += self._create_job_call(
+                addr, irsb, cfg_node, DEFAULT_STATEMENT, ins_addr, function_addr, target, "Ijk_Call"
+            )
+        return jobs
 
     def _resolve_const_folded_next(self, irsb: pyvex.IRSB | None, jumpkind: str) -> int | None:
         """
@@ -4163,6 +4254,13 @@ class CFGFast(ForwardAnalysis[CFGNode, CFGNode, CFGJob, int, object], CFGBase): 
                         addr, cfg_node, irsb, current_function_addr, stmt_idx
                     )
                 if resolved:
+                    if (
+                        jumpkind == "Ijk_Call"
+                        and ij is None
+                        and folded_target is None
+                        and self._call_target_depends_on_predecessors(irsb)
+                    ):
+                        self._predecessor_dependent_calls[addr] = set(resolved_targets)
                     for resolved_target in resolved_targets:
                         if jumpkind == "Ijk_Call":
                             jobs += self._create_job_call(
@@ -4271,6 +4369,9 @@ class CFGFast(ForwardAnalysis[CFGNode, CFGNode, CFGJob, int, object], CFGBase): 
                 else:  # jumpkind == "Ijk_Call" or jumpkind.startswith('Ijk_Sys')
                     self._indirect_jumps_to_resolve.add(ij)
                     self._register_analysis_job(current_function_addr, ij)
+                    if jumpkind == "Ijk_Call" and self._call_target_depends_on_predecessors(irsb):
+                        # A predecessor that we find later may bring the call target
+                        self._predecessor_dependent_calls[addr] = set()
 
                     jobs += self._create_job_call(
                         addr,
@@ -5575,6 +5676,12 @@ class CFGFast(ForwardAnalysis[CFGNode, CFGNode, CFGJob, int, object], CFGBase): 
         # add the new node to indices
         self._model.add_node(new_node.addr, new_node)
 
+        if node.addr != successor.addr:
+            jump = self.indirect_jumps.get(node.addr) or self.model.jump_tables.get(node.addr)
+            if jump is not None and jump.jumpkind == "Ijk_Boring":
+                # Both blocks end at the same indirect jump
+                self._normalize_jump_tables(successor.addr, [node.addr])
+
         # the function starting at this point is probably totally incorrect
         # hopefully, a future call to `make_functions()` will correct everything
         if node.addr in self.kb.functions:
@@ -5740,9 +5847,7 @@ class CFGFast(ForwardAnalysis[CFGNode, CFGNode, CFGJob, int, object], CFGBase): 
 
     def _pop_pending_job(self, returning=True) -> CFGJob | None:
         while self._pending_jobs:
-            job = self._pending_jobs.pop_job(
-                returning=returning if len(self._pending_jobs) < self._check_funcret_max_job else False
-            )
+            job = self._pending_jobs.pop_job(returning=returning)
             if job is not None and job.job_type == CFGJobType.DATAREF_HINTS and self._seg_list.is_occupied(job.addr):
                 # ignore this hint from data refs because the target address has already been analyzed
                 continue

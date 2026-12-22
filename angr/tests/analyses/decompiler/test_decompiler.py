@@ -1850,7 +1850,9 @@ class TestDecompiler(unittest.TestCase):
 
             code_without_spaces = code.replace(" ", "").replace("\n", "")
             assert "while(true" not in code_without_spaces
-            assert "for(" in code_without_spaces
+            # the rep stosq instruction is transformed into a memset call
+            assert "memset(v6,0,0x100);" in code_without_spaces
+            assert "for(" not in code_without_spaces
             m = re.search(r"if\([^=]+==0\)", code_without_spaces)
             assert m is None
 
@@ -6300,6 +6302,11 @@ class TestDecompiler(unittest.TestCase):
         assert re.search(r"if \(\w+ (<|>=) -180\.0f?\)", text) is not None
         assert re.search(r"if \(\w+ (<=|>) 180\.0f?\)", text) is not None
         assert re.search(r"\(v\d+ (<=|>) 180\.0f? \? ", text) is not None
+        # vldrgt only loads 360.0 when the comparison holds
+        assert (
+            re.search(r"\(v\d+ <= 180\.0f? \? v\d+ : 360\.0f?\)|\(v\d+ > 180\.0f? \? 360\.0f? : v\d+\)", text)
+            is not None
+        )
 
     def test_decompiling_msvcrt_IsExceptionObjectToBeDestroyed(self, decompiler_options=None):
         bin_path = os.path.join(test_location, "x86_64", "decompiler", "vcruntime_test.exe")
@@ -6772,48 +6779,6 @@ class TestDecompiler(unittest.TestCase):
         assert out_0 == out_1
 
     def test_decompiling_rep_stosq(self, decompiler_options=None):
-        def _check_rep_stosq(lines: list[str], count: int, increment: str) -> bool:
-            """
-            Example:
-
-
-            for (v7 = 32; v7; v6 += 1)
-            {
-                v7 -= 1;
-                *v6 = 0;
-            }
-            """
-
-            count_line_idx, count_line = next(
-                iter((i, line) for i, line in enumerate(lines) if re.search(f"(v\\d+) = {count}", line)), (None, None)
-            )
-            if count_line is None or count_line_idx is None:
-                return False
-            m = re.search(f"(v\\d+) = {count}", count_line)
-            assert m is not None
-            count_var = m.group(1)
-            next_for_loop_idx = next(
-                iter(i for i, line in enumerate(lines[count_line_idx:]) if line.startswith("for (")), None
-            )
-            if next_for_loop_idx is None:
-                return False
-            next_for_loop_idx += count_line_idx
-
-            for_loop_lines = lines[next_for_loop_idx : next_for_loop_idx + 5]
-            if for_loop_lines[1] != "{" or for_loop_lines[4] != "}":
-                return False
-
-            # check header
-            m = re.match(f"for [^;]+; {count_var}; (v\\d+) {increment}\\)", for_loop_lines[0])
-            if m is None:
-                return False
-            ptr_var = m.group(1)
-            if for_loop_lines[2] != f"{count_var} -= 1;":
-                return False
-
-            m = re.match(f"\\*[^;]*{ptr_var}[^;]* = 0;", for_loop_lines[3])
-            return m is not None
-
         bin_path = os.path.join(
             test_location,
             "x86_64",
@@ -6831,12 +6796,10 @@ class TestDecompiler(unittest.TestCase):
         assert dec.codegen is not None and dec.codegen.text is not None
         print_decompilation_result(dec)
 
-        # rep stosq are transformed into for-loops. check the existence of them
-        lines = [line.strip() for line in dec.codegen.text.split("\n")]
-        # first loop
-        assert _check_rep_stosq(lines, 48, r"= &\w+\->Anonymous")
-        # second loop
-        assert _check_rep_stosq(lines, 32, r"\+= 8") ^ _check_rep_stosq(lines, 32, r"\+= 1")
+        # rep stosq instructions with constant counts are transformed into memset calls
+        assert re.search(r"memset\(&g_40a240, 0, 384\);", dec.codegen.text) is not None
+        assert re.search(r"memset\(&g_40a140[^,]*, 0, 0x100\);", dec.codegen.text) is not None
+        assert "for (" not in dec.codegen.text
 
     def test_decompiling_fprintf_multiple_format_string_args(self, decompiler_options=None):
         bin_path = os.path.join(
@@ -7423,15 +7386,21 @@ class TestDecompiler(unittest.TestCase):
         assert "sub_8003b7d()" in text
         assert "sub_8003219()" in text
         assert "field_20c" in text
+        # the basepri restore after the second loop used to be removed as a dead assignment
+        assert text.count("__set_BASEPRI(") == 6
 
         # with the raw libVEX lift, a dirty statement lands in a loop-condition comma expression; it must render
-        # without a statement terminator. we disable LoopConditionMSERewriter to keep the comma expression
+        # without a statement terminator. we disable LoopConditionMSERewriter to keep the comma expression, and the
+        # rewrite of system registers, whose calls would stay in the loop body
         orig_convert_vex = Clinic._convert_vex  # pylint: disable=protected-access
 
         def _raw_convert_vex(self, block):
             return self._convert_vex_fast(block) or orig_convert_vex(self, block)
 
-        with mock.patch.object(Clinic, "_convert_vex", _raw_convert_vex):
+        with (
+            mock.patch.object(Clinic, "_convert_vex", _raw_convert_vex),
+            mock.patch("angr.analyses.decompiler.clinic.rewrite_system_register_accesses"),
+        ):
             text = _decompile(disable_opts=[LoopConditionMSERewriter])
         assert "__unsupported_jumpkind_Ijk_NoDecode(), " in text
         assert "__unsupported_jumpkind_Ijk_NoDecode();\n," not in text
