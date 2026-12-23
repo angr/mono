@@ -49,9 +49,49 @@ class SimTypeCollection:
         self.names: list[str] | None = None
         self.types: dict[str, SimType] = {}
         self.types_json: dict[str, Any] = {}
+        # other names of a type in this collection, such as the C struct tag of a typedef'd struct
+        self.aliases: dict[str, str] = {}
+        # struct tags whose pointer is a type in this collection, such as HWND__ for HWND
+        self.pointer_aliases: dict[str, str] = {}
+
+    def _canonical_name(self, name: str) -> str:
+        if name not in self.types and name not in self.types_json:
+            return self.aliases.get(name, name)
+        return name
 
     def __contains__(self, name: str) -> bool:
+        name = self._canonical_name(name)
         return name in self.types or name in self.types_json
+
+    def add_alias(self, name: str, *alt_names: str) -> None:
+        """
+        Make each of `alt_names` another name for the type `name` in this collection. A name that the collection
+        defines itself is never shadowed by an alias.
+
+        :param name:        The name of a type in this collection.
+        :param alt_names:   Any number of alternate names.
+        """
+        for alt in alt_names:
+            self.aliases[alt] = name
+
+    def add_pointer_alias(self, name: str, tag: str) -> None:
+        """
+        Record that a pointer to the struct `tag` is the type `name` in this collection, as for a C declaration
+        ``typedef struct tag *name;``.
+
+        :param name:    The name of a pointer type in this collection.
+        :param tag:     The struct tag it points to.
+        """
+        self.pointer_aliases[tag] = name
+
+    def get_pointer_alias(self, tag: str) -> SimType | None:
+        """
+        Get the type that a pointer to the struct `tag` is in this collection, or None if it has none.
+        """
+        name = self.pointer_aliases.get(tag)
+        if name is None or name not in self:
+            return None
+        return self.get(name)
 
     def set_names(self, *names: str):
         self.names = list(names)
@@ -81,6 +121,7 @@ class SimTypeCollection:
             return SimTypeBottom(label=name)
         if name not in self:
             raise AngrMissingTypeError(name)
+        name = self._canonical_name(name)
         if name not in self.types and name in self.types_json:
             if memo is None:
                 memo = {name}
@@ -333,6 +374,7 @@ class SimLibrary:
             proc.cc = self.default_ccs[arch.name](arch)
         if (proc.cc is None or proc.cc.arch != arch) and arch.name in self.fallback_cc:
             proc.cc = self.fallback_cc[arch.name]["Linux"](arch)
+            proc.library_fallback_cc = proc.cc
         if self.has_prototype(proc.display_name):
             proc.prototype = self.get_prototype(proc.display_name, deref=True).with_arch(arch)  # type: ignore
             proc.guessed_prototype = False
@@ -701,9 +743,9 @@ class SimSyscallLibrary(SimLibrary):
         # a bit of a hack.
         name = proc.display_name
         if self.has_prototype(abi, name):
-            # The prototype tables store None for syscalls whose prototype was never parsed
-            # (e.g. rt_sigtimedwait), so has_prototype() can be True while get_prototype()
-            # returns None. Only record a prototype when one is actually available.
+            # The prototype tables store None for syscalls whose prototype was never
+            # parsed, so has_prototype() can be True while get_prototype() returns None.
+            # Only record a prototype when one is actually available.
             proto = self.get_prototype(abi, name, deref=True)
             if proto is not None:
                 proc.guessed_prototype = False
@@ -826,9 +868,9 @@ class SimSyscallLibrary(SimLibrary):
         """
         Check if a function has a prototype associated with it. Demangle the function name if it is a mangled C++ name.
 
-        Syscalls whose signature is unknown are registered with a ``None`` prototype (see, e.g., ``capset`` in
-        ``linux_kernel.py``). Those do not count as having a prototype: this keeps ``has_prototype()`` consistent with
-        ``get_prototype()``, which returns ``None`` for such entries.
+        Syscalls whose signature is unknown are registered with a ``None`` prototype. Those do not count as having
+        a prototype: this keeps ``has_prototype()`` consistent with ``get_prototype()``, which returns ``None`` for
+        such entries.
 
         :param abi:         Name of the ABI.
         :param name:        The syscall name.
@@ -856,6 +898,120 @@ _DEFINITIONS_BASEDIR = os.path.dirname(os.path.realpath(__file__))
 # the separately-released angr_data package.
 _DATA_DEFINITIONS_DIR = angr_data.get_path("procedures", "definitions")
 _EXTERNAL_DEFINITIONS_DIRS: list[str] | None = None
+
+
+# Win32 structs whose C tag is not the typedef name with "tag" or "_" in front, as the SDK headers declare them. Most
+# SDK structs follow that pattern; this table holds the commonly used ones that do not.
+_WIN32_EXTRA_TAG_ALIASES = {
+    # winnt.h: typedef struct _RTL_CRITICAL_SECTION {...} RTL_CRITICAL_SECTION;
+    # minwinbase.h: typedef RTL_CRITICAL_SECTION CRITICAL_SECTION; and the same for the other RTL_ types
+    "_RTL_CRITICAL_SECTION": "CRITICAL_SECTION",
+    "_RTL_CRITICAL_SECTION_DEBUG": "CRITICAL_SECTION_DEBUG",
+    "_RTL_SRWLOCK": "SRWLOCK",
+    "_RTL_CONDITION_VARIABLE": "CONDITION_VARIABLE",
+    "_RTL_BARRIER": "SYNCHRONIZATION_BARRIER",
+    # guiddef.h: typedef struct _GUID {...} GUID; the win32 metadata names it System.Guid
+    "_GUID": "Guid",
+    # wtypes.h: typedef struct tagDEC {...} DECIMAL;
+    "tagDEC": "DECIMAL",
+    # winnt.h: typedef struct _IMAGE_NT_HEADERS {...} IMAGE_NT_HEADERS32; and the same for the optional header
+    "_IMAGE_NT_HEADERS": "IMAGE_NT_HEADERS32",
+    "_IMAGE_OPTIONAL_HEADER": "IMAGE_OPTIONAL_HEADER32",
+    # ws2def.h, ws2ipdef.h, inaddr.h, in6addr.h and winsock2.h: typedef struct sockaddr {...} SOCKADDR; and so on
+    "sockaddr": "SOCKADDR",
+    "sockaddr_in": "SOCKADDR_IN",
+    "sockaddr_in6": "SOCKADDR_IN6",
+    "sockaddr_storage": "SOCKADDR_STORAGE",
+    "in_addr": "IN_ADDR",
+    "in6_addr": "IN6_ADDR",
+    "addrinfo": "ADDRINFOA",
+    "addrinfoW": "ADDRINFOW",
+    "addrinfoexA": "ADDRINFOEXA",
+    "addrinfoexW": "ADDRINFOEXW",
+    "hostent": "HOSTENT",
+    "servent": "SERVENT",
+    "protoent": "PROTOENT",
+    "linger": "LINGER",
+    "timeval": "TIMEVAL",
+    "fd_set": "FD_SET",
+    "WSAData": "WSADATA",
+    # wingdi.h: typedef struct _devicemodeW {...} DEVMODEW;
+    "_devicemodeA": "DEVMODEA",
+    "_devicemodeW": "DEVMODEW",
+    # shlobj_core.h: typedef struct _browseinfoW {...} BROWSEINFOW;
+    "_browseinfoA": "BROWSEINFOA",
+    "_browseinfoW": "BROWSEINFOW",
+    # commdlg.h: typedef struct tagOFNW {...} OPENFILENAMEW; typedef struct tagPDW {...} PRINTDLGW;
+    "tagOFNA": "OPENFILENAMEA",
+    "tagOFNW": "OPENFILENAMEW",
+    "tagPDA": "PRINTDLGA",
+    "tagPDW": "PRINTDLGW",
+    # commctrl.h: typedef struct _HD_ITEMW {...} HDITEMW;
+    "_HD_ITEMA": "HDITEMA",
+    "_HD_ITEMW": "HDITEMW",
+}
+
+# Win32 pointer types that the SDK declares as a pointer to a struct tag other than the type's name with "__" after it
+_WIN32_EXTRA_POINTER_ALIASES = {
+    # commctrl.h: typedef struct _TREEITEM *HTREEITEM; and the same for the others
+    "_TREEITEM": "HTREEITEM",
+    "_IMAGELIST": "HIMAGELIST",
+    "_PSP": "HPROPSHEETPAGE",
+    "_DSA": "HDSA",
+    "_DPA": "HDPA",
+    # winnt.h: typedef struct _TP_POOL TP_POOL, *PTP_POOL; and the same for the others
+    "_TP_CALLBACK_INSTANCE": "PTP_CALLBACK_INSTANCE",
+    "_TP_POOL": "PTP_POOL",
+    "_TP_CLEANUP_GROUP": "PTP_CLEANUP_GROUP",
+    "_TP_WORK": "PTP_WORK",
+    "_TP_TIMER": "PTP_TIMER",
+    "_TP_WAIT": "PTP_WAIT",
+    "_TP_IO": "PTP_IO",
+    # processthreadsapi.h: typedef struct _PROC_THREAD_ATTRIBUTE_LIST *LPPROC_THREAD_ATTRIBUTE_LIST;
+    "_PROC_THREAD_ATTRIBUTE_LIST": "LPPROC_THREAD_ATTRIBUTE_LIST",
+}
+
+
+def _add_win32_tag_aliases(typelib: SimTypeCollection) -> None:
+    """
+    Add the C struct tags of the Windows SDK as aliases to the win32 type collection.
+
+    The win32 type collection is generated from Microsoft's Win32 metadata, which names every type by its typedef name.
+    The SDK headers declare most structs under another tag, as in ``typedef struct tagRECT {...} RECT;`` and
+    ``typedef struct _SYSTEMTIME {...} SYSTEMTIME;``, and each handle with DECLARE_HANDLE, which declares
+    ``struct HWND__`` and ``typedef struct HWND__ *HWND;``. MSVC's C++ name mangling records the tag, so a demangled
+    prototype names ``struct tagRECT`` or ``struct HWND__ *``.
+
+    Each struct X gets the aliases tagX and _X, and each type X that the metadata declares as a pointer to an int gets
+    the pointer alias X__. That is how the metadata declares a DECLARE_HANDLE handle; it declares many other opaque
+    pointer types the same way, and their X__ alias is one that nothing names. The tables above add the commonly used
+    SDK tags that follow neither pattern; the others stay unresolved.
+    """
+    for name, t in typelib.types_json.items():
+        if isinstance(t, str):
+            if t.startswith("{'_t': 'struct'"):
+                kind = "struct"
+            elif t.startswith("{'_t': 'ptr'"):
+                kind = "ptr"
+                t = json_decode(t.replace("'", '"').encode("utf-8"))
+            else:
+                continue
+        elif isinstance(t, dict):
+            kind = t.get("_t")
+        else:
+            continue
+        if kind == "struct":
+            typelib.add_alias(name, *(tag for tag in (f"tag{name}", f"_{name}") if tag not in typelib))
+        elif kind == "ptr" and isinstance(t, dict) and t.get("pts_to", {}).get("_t") == "int":
+            # the metadata declares each DECLARE_HANDLE handle as a pointer to an int, which is what the SDK's struct
+            # X__ holds; many other opaque pointer types are declared the same way and get an alias that nothing names
+            typelib.add_pointer_alias(name, f"{name}__")
+    for tag, name in _WIN32_EXTRA_TAG_ALIASES.items():
+        if name in typelib and tag not in typelib:
+            typelib.add_alias(name, tag)
+    for tag, name in _WIN32_EXTRA_POINTER_ALIASES.items():
+        if name in typelib:
+            typelib.add_pointer_alias(name, tag)
 
 
 def load_type_collections(only=None, skip=None) -> None:
@@ -889,9 +1045,12 @@ def load_type_collections(only=None, skip=None) -> None:
                 # the type collection is already loaded
                 continue
             try:
-                SimTypeCollection.from_json(d)
+                typelib = SimTypeCollection.from_json(d)
             except TypeError:
                 l.warning("Failed to load type collection from %s", f, exc_info=True)
+                continue
+            if typelib.names and "win32" in typelib.names:
+                _add_win32_tag_aliases(typelib)
 
     # supporting legacy type collections defined as Python files
     for _ in autoimport.auto_import_modules(
@@ -916,6 +1075,7 @@ def _load_definitions(
     py_base_dir: str | None = None,
     only: set[str] | None = None,
     skip: set[str] | None = None,
+    library_renames: dict[str, str] | None = None,
 ):
     """
     Load SimLibrary definitions.
@@ -925,6 +1085,7 @@ def _load_definitions(
     (which for angr's own definitions is the ``angr.procedures.definitions`` package directory).
     When ``py_base_dir`` is not given (e.g. for user-supplied external definition directories)
     it defaults to ``json_dir``, preserving the previous single-directory behavior.
+    ``library_renames`` maps a library name in the JSON definitions to the name it is registered under.
     """
     if skip is None:
         skip = set()
@@ -945,6 +1106,8 @@ def _load_definitions(
                         l.warning("Invalid SimLibrary JSON file: %s", f)
                         continue
                     try:
+                        if library_renames:
+                            d["library_names"] = [library_renames.get(name, name) for name in d["library_names"]]
                         SimLibrary.from_json(d)
                     except (TypeError, KeyError):
                         l.warning("Failed to load SimLibrary from %s", f, exc_info=True)
@@ -1050,12 +1213,14 @@ def _update_glibc(libc: SimLibrary):
 def load_win32api_definitions():
     load_win32_type_collections()
     if once("load_win32api_definitions"):
-        api_base_dirs = ["win32", "wdk"]
-        for api_base_dir in api_base_dirs:
+        # The Windows metadata attributes the kernel-mode WFP management functions (fwpmk.h) to fwpuclnt.dll, the
+        # user-mode library. Kernel drivers import them from fwpkclnt.sys.
+        api_base_dirs = {"win32": None, "wdk": {"fwpuclnt.dll": "fwpkclnt.sys"}}
+        for api_base_dir, library_renames in api_base_dirs.items():
             base_dir = os.path.join(_DATA_DEFINITIONS_DIR, api_base_dir)
             if not os.path.isdir(base_dir):
                 continue
-            _load_definitions(base_dir)
+            _load_definitions(base_dir, library_renames=library_renames)
 
         if "kernel32.dll" in SIM_LIBRARIES:
             _update_libkernel32(SIM_LIBRARIES["kernel32.dll"][0])
