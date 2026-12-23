@@ -43,7 +43,7 @@ from angr.analyses.decompiler.block_simplifier import BlockSimplifier, PeepholeO
 from angr.analyses.decompiler.callsite_maker import CallSiteMaker
 from angr.analyses.decompiler.optimization_pass_registry import name_to_pass, pass_to_name
 from angr.analyses.s_liveness import SLivenessAnalysis
-from angr.analyses.s_reaching_definitions import SReachingDefinitions, VVarLocator
+from angr.analyses.s_reaching_definitions import SRDAView, SReachingDefinitions, VVarLocator
 from angr.analyses.s_reaching_definitions.s_rda_model import SRDAModel
 from angr.analyses.stack_pointer_tracker import OffsetVal, Register, StackPointerTracker
 from angr.analyses.typehoon import Typehoon
@@ -77,6 +77,7 @@ from angr.knowledge_plugins.cfg.memory_data import MemoryDataSort
 from angr.knowledge_plugins.functions import Function
 from angr.knowledge_plugins.functions.function import PrototypeSource
 from angr.knowledge_plugins.key_definitions import atoms
+from angr.knowledge_plugins.key_definitions.constants import OP_BEFORE
 from angr.knowledge_plugins.variables.variable_manager import VariableManagerInternal
 from angr.procedures.stubs.UnresolvableCallTarget import UnresolvableCallTarget
 from angr.procedures.stubs.UnresolvableJumpTarget import UnresolvableJumpTarget
@@ -122,8 +123,9 @@ from angr.utils.constants import DEFAULT_STATEMENT
 from angr.utils.go_runtime import is_go_stack_growth_function
 from angr.utils.graph import GraphUtils
 from angr.utils.ssa import is_phi_assignment
+from angr.utils.ssa.tmp_uses_collector import TmpUsesCollector
 from angr.utils.types import dereference_simtype_by_lib, unpack_typeref
-from angr.utils.vex import block_branch_ins_addr
+from angr.utils.vex import block_branch_ins_addr, block_ends_with_branch
 
 from .ail_simplifier import AILSimplifier
 from .ailgraph_walker import AILGraphWalker, RemoveNodeNotice
@@ -1253,6 +1255,8 @@ class Clinic(Analysis, Serializable):
         self._ail_graph = self._duplicate_orphaned_cond_jumps(self._ail_graph)
         # split rep-prefixed string-instruction blocks that exit from both head and tail (repe/repne)
         self._ail_graph = self._split_tail_exiting_head_controlled_loops(self._ail_graph)
+        # split the delay slots of MIPS branch-likely instructions off into their own blocks
+        self._ail_graph = self._split_branch_likely_delay_slots(self._ail_graph)
         # rewrite jmp_rax function calls
         self._ail_graph = self._rewrite_jump_rax_calls(self._ail_graph)
 
@@ -1323,6 +1327,13 @@ class Clinic(Analysis, Serializable):
             simplify_changed_blocks=True,
         )
 
+        # jumps whose targets only became constant during simplification (e.g., MIPS `jr $t9` through the GOT) may be
+        # tail jumps to other functions; turn them into calls before call sites are made
+        self._replace_resolved_tail_jumps_with_calls(self._ail_graph)
+        # The function-level simplification may resolve more tail jumps, so we keep the definitions of the arguments
+        # of these jumps
+        preserve_vvar_ids = self._preserve_vvar_ids | self._unresolved_exit_jump_arg_vvar_ids(self._ail_graph)
+
         # Make call-sites again so we may identify variadic function arguments
         self._update_progress(50.0, text="Making callsites")
         _, _stackarg_offset_manager, _removed_vvar_ids = self._make_callsites(
@@ -1343,6 +1354,7 @@ class Clinic(Analysis, Serializable):
             narrow_expressions=False,
             fold_callexprs_into_conditions=self._fold_callexprs_into_conditions,
             arg_vvars=self.arg_vvars,
+            preserve_vvar_ids=preserve_vvar_ids,
         )
 
         # Run simplification passes
@@ -1364,7 +1376,22 @@ class Clinic(Analysis, Serializable):
                 narrow_expressions=False,
                 fold_callexprs_into_conditions=self._fold_callexprs_into_conditions,
                 arg_vvars=self.arg_vvars,
+                preserve_vvar_ids=preserve_vvar_ids,
             )
+
+        # tail jumps whose targets the function-level simplification resolved (e.g., through a GOT pointer set up in an
+        # earlier block)
+        tail_call_blocks = self._replace_resolved_tail_jumps_with_calls(self._ail_graph)
+        if tail_call_blocks:
+            _, _stackarg_offset_manager, _removed_vvar_ids = self._make_callsites(
+                self._ail_graph,
+                self.func_args,
+                stack_pointer_tracker=self._spt,
+                preserve_vvar_ids=self._preserve_vvar_ids,
+                only_blocks=tail_call_blocks,
+            )
+            self._stackarg_offset_manager.merge(_stackarg_offset_manager)
+            self._removed_vvar_ids |= _removed_vvar_ids
 
     def _stage_make_function_callsites(self) -> None:
         # Make call-sites
@@ -2392,6 +2419,197 @@ class Clinic(Analysis, Serializable):
 
         return ail_graph
 
+    def _unresolved_exit_jump_arg_vvar_ids(self, ail_graph: networkx.DiGraph) -> set[int]:
+        """
+        Find the virtual variables of argument registers that reach the unresolved jumps leaving the function. These
+        jumps may become tail calls once their targets are resolved.
+
+        :return: The IDs of the virtual variables.
+        """
+        blocks = [
+            block
+            for block in ail_graph
+            if ail_graph.out_degree[block] == 0
+            and block.statements
+            and isinstance(block.statements[-1], ailment.Stmt.Jump)
+            and not isinstance(block.statements[-1].target, ailment.Expr.Const)
+        ]
+        if not blocks:
+            return set()
+
+        cc = self.project.factory.cc()
+        reg_names = [*cc.ARG_REGS, *(cc.FP_ARG_REGS or [])]
+        regs = [self.project.arch.registers[name] for name in reg_names]
+        view = SRDAView(self._compute_reaching_definitions(use_callee_saved_regs_at_return=False))
+        vvar_ids = set()
+        for block in blocks:
+            for reg_offset, reg_size in regs:
+                vvar = view.get_reg_vvar_by_stmt(
+                    reg_offset, reg_size, block.addr, block.idx, len(block.statements) - 1, OP_BEFORE
+                )
+                if vvar is not None:
+                    vvar_ids.add(vvar.varid)
+        return vvar_ids
+
+    def _replace_resolved_tail_jumps_with_calls(self, ail_graph: networkx.DiGraph) -> set[tuple[int, int | None]]:
+        """
+        Rewrite jumps to the start of another function into tail calls on the SSA graph: `ret = callee(); return ret`.
+        Call sites must be made for the returned call blocks afterwards, so the callee's prototype supplies the
+        arguments.
+        """
+        call_blocks: set[tuple[int, int | None]] = set()
+        node_addrs = {block.addr for block in ail_graph}
+        ret_reg_offset = self.project.arch.ret_offset
+        returns_value = self._function_returns_value(ail_graph)
+
+        def _tail_call_target(target) -> Function | None:
+            if not isinstance(target, ailment.Expr.Const) or not isinstance(target.value, int):
+                return None
+            addr = target.value
+            if addr == self.function.addr or addr in self.function.block_addrs_set or addr in node_addrs:
+                return None
+            if not self.kb.functions.contains_addr(addr):
+                return None
+            return self.kb.functions.get_by_addr(addr)
+
+        for block in list(ail_graph.nodes()):
+            if not block.statements:
+                continue
+            last_stmt = block.statements[-1]
+            if isinstance(last_stmt, ailment.Stmt.Jump):
+                slots = [("target", last_stmt.target)]
+            elif isinstance(last_stmt, ailment.Stmt.ConditionalJump):
+                slots = [("true_target", last_stmt.true_target), ("false_target", last_stmt.false_target)]
+            else:
+                continue
+
+            for slot_name, target in slots:
+                target_func = _tail_call_target(target)
+                if target_func is None:
+                    continue
+                assert isinstance(target, ailment.Expr.Const)
+                if isinstance(last_stmt, ailment.Stmt.Jump):
+                    self._set_tail_call_prototype(ail_graph, target_func, block.addr, last_stmt.tags["ins_addr"])
+                call_tags = dict(last_stmt.tags)
+                if self.project.arch.branch_delay_slot:
+                    # the jump's delay slot (e.g., the epilogue's `addiu $sp`) runs before the callee
+                    call_tags["sp_after_ins_addr"] = call_tags["ins_addr"] + self.project.arch.instruction_alignment
+                call_expr = ailment.Expr.Call(self._ail_manager.next_atom(), target.copy(), **call_tags)
+                ret_vvar = None
+                if target_func.returning and returns_value and ret_reg_offset is not None:
+                    ret_vvar = ailment.Expr.VirtualVariable(
+                        self._ail_manager.next_atom(),
+                        self.vvar_id_start,
+                        self.project.arch.bits,
+                        ailment.Expr.VirtualVariableCategory.REGISTER,
+                        oident=ret_reg_offset,
+                        **last_stmt.tags,
+                    )
+                    self.vvar_id_start += 1
+                    call_stmt = ailment.Stmt.Assignment(
+                        self._ail_manager.next_atom(), ret_vvar, call_expr, **last_stmt.tags
+                    )
+                else:
+                    call_stmt = ailment.Stmt.SideEffectStatement(
+                        self._ail_manager.next_atom(), call_expr, **last_stmt.tags
+                    )
+
+                if isinstance(last_stmt, ailment.Stmt.Jump):
+                    call_block = block
+                    block.statements[-1] = call_stmt
+                else:
+                    call_block = ailment.Block(self.new_block_addr(), 1, statements=[call_stmt])
+                    ail_graph.add_edge(block, call_block)
+                    setattr(
+                        last_stmt,
+                        slot_name,
+                        ailment.Expr.Const(target.idx, call_block.addr, target.bits, **target.tags),
+                    )
+
+                call_blocks.add((call_block.addr, call_block.idx))
+                if target_func.returning:
+                    ret_exprs = [ret_vvar.copy()] if ret_vvar is not None else []
+                    ret_stmt = ailment.Stmt.Return(self._ail_manager.next_atom(), ret_exprs, **last_stmt.tags)
+                    ret_block = ailment.Block(self.new_block_addr(), 1, statements=[ret_stmt])
+                    ail_graph.add_edge(call_block, ret_block, type="fake_return")
+
+        return call_blocks
+
+    def _set_tail_call_prototype(
+        self, ail_graph: networkx.DiGraph, target_func: Function, callsite_block_addr: int, callsite_ins_addr: int
+    ) -> None:
+        """
+        A tail jump resolved after calling-convention recovery has no call-site prototype. Recover one the way
+        _recover_calling_conventions does for calls to a callee without a prototype: from the callee itself for
+        SimProcedures and PLT stubs, else from another call of the callee in this function, else by analyzing the call
+        site.
+        """
+        callsite_protos = self.kb.callsite_prototypes
+        if target_func.calling_convention is not None and target_func.get_prototype(self.flavor) is not None:
+            return
+        if callsite_protos.has_prototype(callsite_block_addr, flavor=self.flavor):
+            return
+
+        if target_func.is_simprocedure or target_func.is_plt:
+            cc = self.project.analyses.CallingConvention(
+                target_func,
+                fail_fast=self._fail_fast,  # type: ignore
+                flavor=self.flavor,
+            )
+            if cc.cc is not None and cc.prototype is not None:
+                callsite_protos.set_prototype(
+                    callsite_block_addr, cc.cc, cc.prototype, manual=False, flavor=self.flavor
+                )
+            return
+
+        for block in ail_graph:
+            if not block.statements or not callsite_protos.has_prototype(block.addr, flavor=self.flavor):
+                continue
+            last_stmt = block.statements[-1]
+            if isinstance(last_stmt, ailment.Stmt.SideEffectStatement):
+                call = last_stmt.expr
+            elif isinstance(last_stmt, ailment.Stmt.Assignment):
+                call = last_stmt.src
+            else:
+                continue
+            if (
+                isinstance(call, ailment.Expr.Call)
+                and isinstance(call.target, ailment.Expr.Const)
+                and call.target.value == target_func.addr
+            ):
+                callsite_protos.set_prototype(
+                    callsite_block_addr,
+                    callsite_protos.get_cc(block.addr, flavor=self.flavor),
+                    callsite_protos.get_prototype(block.addr, flavor=self.flavor),
+                    manual=False,
+                    flavor=self.flavor,
+                )
+                return
+
+        cc = self.project.analyses.CallingConvention(
+            None,
+            analyze_callsites=True,
+            caller_func_addr=self.function.addr,
+            callsite_block_addr=callsite_block_addr,
+            callsite_insn_addr=callsite_ins_addr,
+            fail_fast=self._fail_fast,  # type: ignore
+            flavor=self.flavor,
+        )
+        if cc.cc is not None and cc.prototype is not None:
+            callsite_protos.set_prototype(callsite_block_addr, cc.cc, cc.prototype, manual=False, flavor=self.flavor)
+
+    def _function_returns_value(self, ail_graph: networkx.DiGraph) -> bool:
+        """
+        Whether the returns of this function carry a value: decided by its existing return statements, else by its
+        prototype.
+        """
+        for block in ail_graph:
+            for stmt in block.statements:
+                if isinstance(stmt, ailment.Stmt.Return):
+                    return bool(stmt.ret_exprs)
+        proto = self.function.get_prototype(self.flavor)
+        return proto is None or not isinstance(proto.returnty, SimTypeBottom)
+
     @timethis
     def _fix_special_call_calling_conventions(self, ail_graph: networkx.DiGraph) -> networkx.DiGraph:
         """
@@ -3158,9 +3376,10 @@ class Clinic(Analysis, Serializable):
         func_args: set[ailment.Expr.VirtualVariable] | None = None,
         stack_pointer_tracker=None,
         preserve_vvar_ids: set[int] | None = None,
+        only_blocks: set[tuple[int, int | None]] | None = None,
     ):
         """
-        Simplify all function call statements.
+        Simplify all function call statements, or only those ending the blocks in only_blocks.
         """
 
         rd = (
@@ -3174,6 +3393,8 @@ class Clinic(Analysis, Serializable):
 
         def _handler(block):
             nonlocal stackarg_offset_manager, removed_vvar_ids
+            if only_blocks is not None and (block.addr, block.idx) not in only_blocks:
+                return None
             csm = CallSiteMaker(
                 self.project,
                 block,
@@ -4600,6 +4821,153 @@ class Clinic(Analysis, Serializable):
 
         return ail_graph
 
+    def _split_branch_likely_delay_slots(
+        self, ail_graph: networkx.DiGraph[ailment.Block]
+    ) -> networkx.DiGraph[ailment.Block]:
+        """
+        Split MIPS blocks that end in a branch-likely instruction (beql, bnel, etc.) into a head that ends with the
+        branch and a tail that holds its delay slot.
+
+        A branch-likely instruction only executes its delay slot when the branch is taken. libVEX lifts it as an exit to
+        the instruction after the delay slot, followed by the delay slot, so the AIL block has a conditional jump in the
+        middle and the statements after it only run on its false branch. The tail is placed at the address of the delay
+        slot and jumps to the branch target.
+
+        This pass runs before any SSA transformations.
+        """
+
+        if not self.project.arch.name.startswith("MIPS"):
+            return ail_graph
+
+        block_addrs = {block.addr for block in ail_graph}
+        for block in list(ail_graph):
+            cond_stmt_idx = next(
+                (i for i, stmt in enumerate(block.statements[:-1]) if isinstance(stmt, ailment.Stmt.ConditionalJump)),
+                None,
+            )
+            if cond_stmt_idx is None:
+                continue
+            cond_stmt = block.statements[cond_stmt_idx]
+            assert isinstance(cond_stmt, ailment.Stmt.ConditionalJump)
+            assert block.original_size is not None
+            ins_addr = cond_stmt.tags["ins_addr"]
+            tail_addr = ins_addr + 4
+            # The branch and its delay slot must end the block, and only the delay slot may follow the jump. We do not
+            # split a delay slot that transfers control or makes a call
+            if block.addr + block.original_size != tail_addr + 4 or not all(
+                stmt.tags["ins_addr"] == tail_addr
+                and not isinstance(
+                    stmt,
+                    (
+                        ailment.Stmt.Jump,
+                        ailment.Stmt.ConditionalJump,
+                        ailment.Stmt.Return,
+                        ailment.Stmt.SideEffectStatement,
+                    ),
+                )
+                and not (isinstance(stmt, ailment.Stmt.Assignment) and isinstance(stmt.src, Call))
+                for stmt in block.statements[cond_stmt_idx + 1 :]
+            ):
+                continue
+            if not isinstance(cond_stmt.true_target, ailment.Expr.Const) or not isinstance(
+                cond_stmt.false_target, ailment.Expr.Const
+            ):
+                continue
+            if ail_graph.has_edge(block, block):
+                # a branch-likely to the start of its own block makes a single-block loop that leaves at the conditional
+                # jump and runs the delay slot as the rest of its body. this is the shape of a lifted rep stosX, which
+                # SSA and structuring already handle as a head-controlled loop
+                continue
+            branch_target = cond_stmt.false_target.value_int, cond_stmt.false_target_idx
+            if not any((succ.addr, succ.idx) == branch_target for succ in ail_graph.succ[block]):
+                # the branch leaves the function
+                continue
+            if tail_addr in block_addrs:
+                l.warning("Cannot split the branch-likely block at %#x: %#x is taken.", block.addr, tail_addr)
+                continue
+
+            # tmps are block-local, so the tail recomputes the ones that the delay slot reads. this is only sound when
+            # nothing but tmp assignments sits between their definitions and the conditional jump
+            tmp_uses = TmpUsesCollector()
+            tmp_uses.walk(block)
+            tmps_read_at: defaultdict[int, set[int]] = defaultdict(set)
+            for (tmp_idx, _), uselocs in tmp_uses.tmp_and_uselocs.items():
+                for _, stmt_idx in uselocs:
+                    tmps_read_at[stmt_idx].add(tmp_idx)
+            tmp_def_at = {
+                stmt.dst.tmp_idx: i
+                for i, stmt in enumerate(block.statements[:cond_stmt_idx])
+                if isinstance(stmt, ailment.Stmt.Assignment) and isinstance(stmt.dst, ailment.Expr.Tmp)
+            }
+            copied_stmt_idxs: set[int] = set()
+            worklist = [tmp for i in range(cond_stmt_idx + 1, len(block.statements)) for tmp in tmps_read_at[i]]
+            while worklist:
+                def_idx = tmp_def_at.get(worklist.pop())
+                if def_idx is not None and def_idx not in copied_stmt_idxs:
+                    copied_stmt_idxs.add(def_idx)
+                    worklist.extend(tmps_read_at[def_idx])
+            if copied_stmt_idxs and not all(
+                isinstance(stmt, ailment.Stmt.Assignment) and isinstance(stmt.dst, ailment.Expr.Tmp)
+                for stmt in block.statements[min(copied_stmt_idxs) : cond_stmt_idx]
+            ):
+                l.warning(
+                    "Cannot split the branch-likely block at %#x: its delay slot reads tmps that cannot be recomputed.",
+                    block.addr,
+                )
+                continue
+            block_addrs.add(tail_addr)
+
+            block_copy = block.deep_copy(self._ail_manager)
+            tail = ailment.Block(
+                tail_addr,
+                4,
+                statements=[
+                    *(block_copy.statements[i] for i in sorted(copied_stmt_idxs)),
+                    *block_copy.statements[cond_stmt_idx + 1 :],
+                    ailment.Stmt.Jump(
+                        self._ail_manager.next_atom(),
+                        cond_stmt.false_target,
+                        target_idx=cond_stmt.false_target_idx,
+                        **cond_stmt.tags,
+                    ),
+                ],
+            )
+            if self._insert_labels:
+                self._insert_block_label(tail)
+
+            tail_target = ailment.Expr.Const(
+                self._ail_manager.next_atom(), tail_addr, cond_stmt.false_target.bits, **cond_stmt.false_target.tags
+            )
+            head = block.copy(
+                statements=[
+                    *block.statements[:cond_stmt_idx],
+                    ailment.Stmt.ConditionalJump(
+                        cond_stmt.idx,
+                        cond_stmt.condition,
+                        cond_stmt.true_target,
+                        tail_target,
+                        true_target_idx=cond_stmt.true_target_idx,
+                        **cond_stmt.tags,
+                    ),
+                ]
+            )
+            head.original_size = tail_addr - block.addr
+
+            in_edges = list(ail_graph.in_edges(block, data=True))
+            out_edges = list(ail_graph.out_edges(block, data=True))
+            ail_graph.remove_node(block)
+            for pred, _, data in in_edges:
+                ail_graph.add_edge(pred, head, **data)
+            for _, succ, data in out_edges:
+                if (succ.addr, succ.idx) == branch_target:
+                    ail_graph.add_edge(head, tail, **data)
+                    ail_graph.add_edge(tail, succ, **data)
+                    if (cond_stmt.true_target.value_int, cond_stmt.true_target_idx) != branch_target:
+                        continue
+                ail_graph.add_edge(head, succ, **data)
+
+        return ail_graph
+
     def _rewrite_jump_rax_calls(self, ail_graph: networkx.DiGraph) -> networkx.DiGraph:
         """
         Rewrite calls to special functions (e.g., guard_dispatch_icall_nop) into `call rax`.
@@ -5148,6 +5516,16 @@ class Clinic(Analysis, Serializable):
             # the following instructions of the same IT block belong to the two arms as well
             arms_end = self._it_arms_end(ctx_addr, ite_ins_addr, arms_end, original_block_end)
 
+        if (
+            self.project.arch.branch_delay_slot
+            and arms_end == original_block_end
+            and block_ends_with_branch(self.project.factory.block(block_addr, size=original_block.original_size).vex)
+        ):
+            # The instruction is in the delay slot of a branch, and the arms would continue at the next instruction
+            # instead of the target of the branch. For example, 0x454178 in mipsel/busybox is a `movt` in the delay slot
+            # of the `b` at 0x454174.
+            return None
+
         # build the true block and the false block
         true_block_ail = self._relift_range(ctx_addr, ite_ins_addr, arms_end, take_true=True, all_related=in_thumb)
         false_block_ail = self._relift_range(ctx_addr, ite_ins_addr, arms_end, take_true=False, all_related=in_thumb)
@@ -5340,7 +5718,9 @@ class Clinic(Analysis, Serializable):
                         comparison_stmt.tags["ins_addr"]
                     )
                 else:
-                    cmp_rpos = min(len(intended_head_block.instruction_addrs), 2)
+                    cmp_rpos = min(
+                        len(intended_head_block.instruction_addrs), 3 if self.project.arch.branch_delay_slot else 2
+                    )
                 self._fix_abnormal_switch_case_heads_case2(
                     ail_graph,
                     candidate,
