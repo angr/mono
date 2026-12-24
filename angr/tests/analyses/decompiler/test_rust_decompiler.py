@@ -10,10 +10,11 @@ import unittest
 import networkx
 
 import angr
+from angr.analyses.decompiler import DecompilationStage, Decompiler
 from angr.analyses.decompiler.edits import rename_variable
 from angr.rust.sim_type import RustSimEnum, RustSimType
 from angr.rust.utils.rust_sigs import get_default_sig_dir
-from tests.common import bin_location, recover_call_tree_cfg
+from tests.common import bin_location, load_project_with_scoped_cfg, recover_call_tree_cfg
 
 RUST_BINARIES_BASE = os.path.join(bin_location, "tests", "x86_64", "rust", "coreutils")
 
@@ -267,6 +268,30 @@ class TestFmtNightly20230522O3(_FmtTests):
         self._check_parse_arguments()
 
 
+class TestIndexedStore(unittest.TestCase):
+    def test_displacement_does_not_capture_path_separator(self):
+        path = os.path.join(bin_location, "tests", "x86_64", "rust_hello_world")
+        proj, cfg = load_project_with_scoped_cfg(
+            path,
+            0x418FF0,
+            extra_func_addrs=[0x424060],
+            expand_call_tree=False,
+            project_kwargs={"auto_load_libs": False},
+            ccc_kwargs={"recover_variables": True},
+        )
+        proj.analyses.RustSymbolRecovery()
+        proj.analyses.TypeDBLoader()
+
+        # The indexed store at 0x419bc3 has a displacement of 0x28. A global there would
+        # also cover the '/' byte (0x2f) used by PathBuf::push in the same knowledge base.
+        decompile = proj.analyses[Decompiler].prep(fail_fast=True)
+        decompile(cfg.functions[0x418FF0], cfg=cfg.model, flavor="rust", end_stage=DecompilationStage.CLINIC)
+        self.assertFalse(proj.kb.dec_variables.get_global_manager("rust").get_global_variables(0x28))
+        push = decompile(cfg.functions[0x424060], cfg=cfg.model, flavor="rust")
+        assert push.codegen is not None and push.codegen.text is not None
+        self.assertIn(" = 47;", push.codegen.text)
+
+
 class TestFlavorSwitch(unittest.TestCase):
     """Decompiling a function with the Rust flavor and then the C flavor must not reuse Rust-flavor variables."""
 
@@ -473,6 +498,33 @@ class TestXsv(unittest.TestCase):
         # xsv::cmd::split::Args::new_writer: DerefCoercionSimplifier reads the return type of a format!() macro
         text = self._decompile(0x576300, depth=1)
         assert "format!(" in text
+
+
+class TestFakeCryptStackResultBytes(unittest.TestCase):
+    """C decompilation of FakeCrypt-stripped, a stripped x86-64 Rust binary."""
+
+    BINARY = os.path.join(bin_location, "tests", "x86_64", "rust", "FakeCrypt-stripped")
+
+    def test_byte_read_of_a_stack_result_whose_address_is_passed(self):
+        # rustc-demangle's error branches: each function passes the address of a 16-byte stack slot to a callee
+        # (lea r14, [rbp - 0x30] in 0x4cafa1) and then reads single bytes of it, at offset 8 (at offsets 1 and 8 in
+        # 0x4cbd95), to decide between "{invalid syntax}" and "{recursion limit reached}". The stack vvar can be
+        # linked to the one-byte variable recovered for the reference, typed char, and the read used char's stride:
+        # `*&(&v2)[8]`, which is 128 bytes past `v2` where `v2` is declared uint128_t.
+        reads = {0x4CAFA1: (8,), 0x4CBD95: (1, 8), 0x4CCED6: (8,)}
+        proj = angr.Project(self.BINARY, auto_load_libs=False)
+        cfg = proj.analyses.CFGFast(normalize=True)
+        funcs = set(reads)
+        for addr in reads:
+            funcs |= set(proj.kb.functions.callgraph.successors(addr))
+        proj.analyses.CompleteCallingConventions(prioritize_func_addrs=sorted(funcs), skip_other_funcs=True)
+        for addr, offsets in reads.items():
+            dec = proj.analyses.Decompiler(proj.kb.functions[addr], cfg=cfg.model)
+            assert dec.codegen is not None and dec.codegen.text is not None
+            text = dec.codegen.text
+            assert "&v2)[" not in text, hex(addr)
+            for offset in offsets:
+                assert f"*(char *)((void*)&v2 + {offset})" in text, hex(addr)
 
 
 def _rust_showcase_binary(name: str) -> str:

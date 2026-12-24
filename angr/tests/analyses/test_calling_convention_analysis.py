@@ -11,6 +11,7 @@ import unittest
 from functools import wraps
 
 import archinfo
+import cle
 import networkx
 
 import angr
@@ -35,6 +36,7 @@ from angr.calling_conventions import (
     SimRegArg,
     SimStackArg,
 )
+from angr.codenode import BlockNode
 from angr.errors import AngrRuntimeError
 from angr.sim_type import (
     SimTypeBottom,
@@ -42,6 +44,7 @@ from angr.sim_type import (
     SimTypeFloat,
     SimTypeFunction,
     SimTypeInt,
+    SimTypeInt128,
     SimTypeLongLong,
     SimTypePointer,
 )
@@ -99,6 +102,20 @@ def _callsite_arg_count(
 # pylint: disable=missing-class-docstring
 # pylint: disable=no-self-use
 class TestCallingConventionAnalysis(unittest.TestCase):
+    def test_ppc64_elfv2_stack_arguments(self):
+        # The local entry of _nl_make_l10nflist reads three arguments at entry SP+96, +104 and +112.
+        addr = 0x10007AC8
+        proj, _ = load_project_with_scoped_cfg(
+            os.path.join(test_location, "ppc64el", "fauxware_static"),
+            addr,
+            expand_call_tree=False,
+            project_kwargs={"auto_load_libs": False},
+        )
+        func = proj.kb.functions[addr]
+        assert func.calling_convention is not None and func.prototype is not None
+        locs = func.calling_convention.arg_locs(func.prototype)
+        assert [arg.stack_offset for arg in locs if isinstance(arg, SimStackArg)] == [96, 104, 112]
+
     def test_schedule_parallel_calls_and_recursion(self):
         # pylint: disable=protected-access
         proj = angr.load_shellcode(b"\xc3" * 8, arch="amd64")
@@ -342,6 +359,31 @@ class TestCallingConventionAnalysis(unittest.TestCase):
         assert len(prototype.args) == 1
         assert cc.arg_locs(prototype)[0] == SimStackArg(4, 4)
 
+    def test_x86_ecx_reloaded_after_a_call_is_an_argument(self):
+        # sub_10062440 spills ecx to [ebp-4], calls sub_100627d0, reloads ecx from [ebp-4] and passes it to the
+        # fastcall function sub_1005f370, so ecx is an argument of sub_10062440
+        binary_path = os.path.join(
+            test_location, "i386", "windows", "53575875777863a69a573be858e75ceea834ea54c844bb528128a4ad16879d45"
+        )
+        proj, _ = load_project_with_scoped_cfg(binary_path, 0x10062440, window=0x20)
+
+        func = proj.kb.functions[0x10062440]
+        assert func.calling_convention is not None and func.prototype is not None
+        assert SimRegArg("ecx", 4) in func.calling_convention.arg_locs(func.prototype)
+
+    def test_x86_pop_from_slot_under_a_wider_store_is_not_ecx(self):
+        # sub_723ba0 reserves a double's stack argument with `push ecx; push ecx`, overwrites both slots with
+        # `movsd qword ptr [esp], xmm0`, and cleans up after the call with `pop ecx; pop ecx`, which does not read back
+        # ecx's entry value
+        binary_path = os.path.join(
+            test_location, "i386", "windows", "a71a3c3b922705cb5e2d8aa9c74f5c73c47fb27f10b1327eb2bb054d99a14397"
+        )
+        proj, _ = load_project_with_scoped_cfg(binary_path, 0x723BA0)
+
+        func = proj.kb.functions[0x723BA0]
+        assert func.calling_convention is not None and func.prototype is not None
+        assert SimRegArg("ecx", 4) not in func.calling_convention.arg_locs(func.prototype)
+
     def test_callsite_inference_amd64(self):
         # Calling convention analysis should be able to determine calling convention of a library function by
         # analyzing its callsites.
@@ -392,6 +434,339 @@ class TestCallingConventionAnalysis(unittest.TestCase):
         assert facts.retval_size is None and not facts.retval_incidental
         cca = proj.analyses.CallingConvention(func=func, cfg=cfg.model, analyze_callsites=True, collect_facts=True)
         assert cca.prototype is not None and not isinstance(cca.prototype.returnty, SimTypeBottom)
+
+    def test_rust_overflow_register_set_before_a_call_is_an_argument(self):
+        # <alloc::alloc::Global as Allocator>::deallocate: mov rax, rsi; mov rsi, rdx; mov rdx, rax;
+        # jmp __rust_dealloc. rdx is __rust_dealloc's third argument, not the high half of a 128-bit return value
+        binary_path = os.path.join(test_location, "x86_64", "printenv-rust")
+        proj = angr.Project(binary_path, auto_load_libs=False)
+        assert proj.is_rust_binary
+        cfg = proj.analyses.CFGFast(normalize=True)
+        func = proj.kb.functions.get_by_addr(0x486890)
+        facts = proj.analyses[FactCollector].prep()(func)
+        assert facts.retval_size == 8
+        cca = proj.analyses.CallingConvention(func=func, cfg=cfg.model, collect_facts=True)
+        assert cca.prototype is not None and not isinstance(cca.prototype.returnty, SimTypeInt128)
+
+    def test_rust_path_into_a_function_that_never_returns_has_no_return_value(self):
+        # core::panicking::panic is `-> !`: its one block calls core::panicking::panic_fmt, which never returns
+        # either. rustc_demangle::v0::Printer::skipping_printing returns `()`; besides its `ret` it has a path that
+        # calls core::result::unwrap_failed, which never returns
+        binary_path = os.path.join(test_location, "x86_64", "rust_hello_world")
+        proj = angr.Project(binary_path, auto_load_libs=False)
+        assert proj.is_rust_binary
+        cfg = proj.analyses.CFGFast(normalize=True)
+        proj.analyses.CompleteCallingConventions(cfg=cfg.model, recover_variables=True)
+
+        panic = cfg.functions.function(name="_ZN4core9panicking5panic17hee69a8315e4031d6E")
+        assert panic is not None and panic.returning is False
+        assert proj.analyses[FactCollector].prep()(panic).retval_size is None
+        assert panic.prototype is not None and isinstance(panic.prototype.returnty, SimTypeBottom)
+
+        skipping = cfg.functions.function(name="_ZN14rustc_demangle2v07Printer17skipping_printing17h67c7d867236d40d2E")
+        assert skipping is not None and skipping.returning is True
+        assert skipping.prototype is not None and isinstance(skipping.prototype.returnty, SimTypeBottom)
+
+    def test_go_second_result_word_read_by_a_caller(self):
+        # regexp/syntax.appendTable returns the []rune its last appendRange call returned, in rax, rbx and rcx, and
+        # no block within three blocks of its ret writes them. (*parser).parseUnicodeClass stores rbx and rcx right
+        # after calling it
+        binary_path = os.path.join(test_location, "x86_64", "go", "corpus", "age-keygen-v1.3.1-linux-amd64")
+        loader = cle.Loader(binary_path, auto_load_libs=False)
+
+        def addr_of(name: str) -> int:
+            sym = loader.find_symbol(name)
+            assert sym is not None, name
+            return sym.rebased_addr
+
+        table_addr = addr_of("regexp/syntax.appendTable")
+        range_addr = addr_of("regexp/syntax.appendRange")
+        caller_addr = addr_of("regexp/syntax.(*parser).parseUnicodeClass")
+        proj, _ = load_project_with_scoped_cfg(
+            binary_path, table_addr, extra_func_addrs=[range_addr, caller_addr], call_tree_depth=2
+        )
+        append_range = proj.kb.functions[range_addr]
+        assert append_range.prototype is not None and isinstance(append_range.prototype.returnty, SimTypeInt128)
+        append_table = proj.kb.functions[table_addr]
+        assert append_table.prototype is not None and isinstance(append_table.prototype.returnty, SimTypeInt128)
+
+    def test_go_result_passed_through_from_an_argument(self):
+        # time.nextStdChunk returns (prefix string, std int, suffix string), and prefix is a slice of the layout
+        # string it was passed, so no instruction writes rax; time.Time.appendFormat reads rbx right after the call.
+        # runtime.acquireSudog returns one pointer, written too far from its ret for the scan; runtime.semacquire1
+        # stores rax right after calling it
+        binary_path = os.path.join(test_location, "x86_64", "go", "corpus", "age-keygen-v1.3.1-linux-amd64")
+        loader = cle.Loader(binary_path, auto_load_libs=False)
+
+        def addr_of(name: str) -> int:
+            sym = loader.find_symbol(name)
+            assert sym is not None, name
+            return sym.rebased_addr
+
+        chunk_addr = addr_of("time.nextStdChunk")
+        sudog_addr = addr_of("runtime.acquireSudog")
+        proj, _ = load_project_with_scoped_cfg(
+            binary_path,
+            chunk_addr,
+            extra_func_addrs=[addr_of("time.Time.appendFormat"), sudog_addr, addr_of("runtime.semacquire1")],
+            call_tree_depth=1,
+        )
+        chunk = proj.kb.functions[chunk_addr]
+        assert proj.analyses[FactCollector].prep()(chunk).retval_size == 16
+        assert chunk.prototype is not None and isinstance(chunk.prototype.returnty, SimTypeInt128)
+        sudog = proj.kb.functions[sudog_addr]
+        assert proj.analyses[FactCollector].prep()(sudog).retval_size == 8
+
+    def test_go_result_from_callers_is_one_word_when_only_the_first_is_read(self):
+        # on AArch64, runtime.acquireSudog's ret path sets x1 as scratch (the inlined releasem storing stackPreempt),
+        # and its x0 write is too far back for the scan. Its callers read x0 after the call and set x1 before reading
+        # it, so it returns its one pointer
+        binary_path = os.path.join(test_location, "aarch64", "go", "corpus", "age-v1.3.1-darwin-arm64")
+        loader = cle.Loader(binary_path, auto_load_libs=False)
+
+        def addr_of(name: str) -> int:
+            sym = loader.find_symbol(name)
+            assert sym is not None, name
+            return sym.rebased_addr
+
+        sudog_addr = addr_of("runtime.acquireSudog")
+        callers = ["runtime.chansend", "runtime.chanrecv", "runtime.selectgo", "runtime.semacquire1"]
+        proj, _ = load_project_with_scoped_cfg(
+            binary_path, sudog_addr, extra_func_addrs=[addr_of(name) for name in callers], call_tree_depth=1
+        )
+        sudog = proj.kb.functions[sudog_addr]
+        assert proj.analyses[FactCollector].prep()(sudog).retval_size == 8
+
+    def test_go_result_a_call_leaves_is_settled_by_callers_reading_result_registers(self):
+        # time.quote returns what runtime.slicebytetostring returned (`bl slicebytetostring; ret`), and
+        # internal/bytealg.MakeNoZero what mallocgc returned, so their only return value is a callee's result. Some
+        # callers read the second or third result register first: time.Time.GoString adds x1, strings.(*Builder).grow
+        # compares rcx before rax. runtime.gopark returns nothing and ends by calling runtime.mcall; the nil check
+        # runtime.gcBgMarkWorker makes after calling it, `test byte ptr [r9], al`, reads al but consumes no result
+        for arch, binary, func_name, callers, returns in (
+            (
+                "aarch64",
+                "age-v1.3.1-darwin-arm64",
+                "time.quote",
+                ["time.Time.GoString", "time.(*ParseError).Error"],
+                True,
+            ),
+            (
+                "x86_64",
+                "age-keygen-v1.3.1-linux-amd64",
+                "internal/bytealg.MakeNoZero",
+                ["strings.(*Builder).grow"],
+                True,
+            ),
+            ("x86_64", "age-keygen-v1.3.1-linux-amd64", "runtime.gopark", ["runtime.gcBgMarkWorker"], False),
+        ):
+            binary_path = os.path.join(test_location, arch, "go", "corpus", binary)
+            loader = cle.Loader(binary_path, auto_load_libs=False)
+            func_sym = loader.find_symbol(func_name)
+            assert func_sym is not None, func_name
+            caller_addrs = []
+            for name in callers:
+                sym = loader.find_symbol(name)
+                assert sym is not None, name
+                caller_addrs.append(sym.rebased_addr)
+            proj, cfg = load_project_with_scoped_cfg(
+                binary_path, func_sym.rebased_addr, extra_func_addrs=caller_addrs, call_tree_depth=1
+            )
+            func = proj.kb.functions[func_sym.rebased_addr]
+            # the decompiler analyzes the function again with its own prototype cleared; otherwise the stack-growth
+            # path, which jumps back to the entry, hands the analysis the prototype it is computing
+            func.prototype = None
+            facts = proj.analyses[FactCollector].prep()(func)
+            assert facts.retval_incidental is not returns, func_name
+            if returns:
+                assert facts.retval_size == 16, func_name
+            proj.analyses[Decompiler].prep()(func, cfg=cfg.model)
+            assert func.prototype is not None, func_name
+            expected = SimTypeInt128 if returns else SimTypeBottom
+            assert isinstance(func.prototype.returnty, expected), func_name
+
+    def test_go_result_handed_on_by_a_caller_is_settled_by_its_callers(self):
+        # runtime.newarray returns what mallocgc returned, so its only return value is a callee's result. Its caller
+        # internal/runtime/maps.newarray returns right after the call and hands the result on, and that function's own
+        # callers, such as internal/runtime/maps.(*table).reset, store it. flag.(*FlagSet).defaultUsage returns nothing
+        # and ends by calling PrintDefaults; flag.(*FlagSet).usage returns right after calling it, and usage's caller
+        # parseOne does not read a result after that call
+        binary_path = os.path.join(test_location, "x86_64", "go", "corpus", "age-keygen-v1.3.1-linux-amd64")
+        loader = cle.Loader(binary_path, auto_load_libs=False)
+        funcs = {sym.name: sym.rebased_addr for sym in loader.main_object.symbols if sym.is_function}
+        for func_name, others, returns in (
+            (
+                "runtime.newarray",
+                [
+                    "internal/runtime/maps.newarray",
+                    "internal/runtime/maps.(*Map).growToSmall",
+                    "internal/runtime/maps.(*table).reset",
+                ],
+                True,
+            ),
+            (
+                "flag.(*FlagSet).defaultUsage",
+                ["flag.(*FlagSet).usage", "flag.(*FlagSet).parseOne", "flag.(*FlagSet).defaultUsage-fm"],
+                False,
+            ),
+        ):
+            proj, cfg = load_project_with_scoped_cfg(
+                binary_path, funcs[func_name], extra_func_addrs=[funcs[n] for n in others], call_tree_depth=1
+            )
+            func = proj.kb.functions[funcs[func_name]]
+            proj.analyses[Decompiler].prep()(func, cfg=cfg.model)
+            assert func.prototype is not None, func_name
+            assert isinstance(func.prototype.returnty, SimTypeBottom) is not returns, func_name
+
+    def test_go_pointer_method_wrapper_returns_what_the_value_method_returns(self):
+        # reflect.(*ChanDir).String and time.(*Time).GoString are the wrappers the compiler generates for value methods.
+        # Their only call site is their own stack-growth path jumping back to the entry, which reads nothing. The method
+        # value flag.(*FlagSet).defaultUsage-fm wraps a method that returns nothing, and sync.OnceFunc.func1.1.1, a
+        # deferred closure, returns nothing either
+        binary_path = os.path.join(test_location, "x86_64", "go", "corpus", "age-keygen-v1.3.1-linux-amd64")
+        loader = cle.Loader(binary_path, auto_load_libs=False)
+        funcs = {sym.name: sym.rebased_addr for sym in loader.main_object.symbols if sym.is_function}
+        for func_name, returns in (
+            ("reflect.(*ChanDir).String", True),
+            ("time.(*Time).GoString", True),
+            ("flag.(*FlagSet).defaultUsage-fm", False),
+            ("sync.OnceFunc.func1.1.1", False),
+        ):
+            proj, cfg = load_project_with_scoped_cfg(binary_path, funcs[func_name], call_tree_depth=1)
+            func = proj.kb.functions[funcs[func_name]]
+            proj.analyses[Decompiler].prep()(func, cfg=cfg.model)
+            assert func.prototype is not None, func_name
+            assert isinstance(func.prototype.returnty, SimTypeBottom) is not returns, func_name
+
+    def test_go_result_declared_by_go_settles_a_result_a_call_leaves(self):
+        # time.(*Timer).Stop returns what stopTimer returned (`call stopTimer; ret`). No instruction in the binary
+        # calls it directly, only the jump back from its own stack-growth path, so no caller settles whether the
+        # result is returned; Go's signature database says it returns a bool. flag.(*FlagSet).defaultUsage ends by
+        # calling PrintDefaults and returns nothing, and the database says so
+        binary_path = os.path.join(test_location, "x86_64", "go", "corpus", "age-keygen-v1.3.1-linux-amd64")
+        loader = cle.Loader(binary_path, auto_load_libs=False)
+        funcs = {sym.name: sym.rebased_addr for sym in loader.main_object.symbols if sym.is_function}
+        for func_name, returns in (("time.(*Timer).Stop", True), ("flag.(*FlagSet).defaultUsage", False)):
+            proj, cfg = load_project_with_scoped_cfg(binary_path, funcs[func_name], call_tree_depth=1)
+            func = proj.kb.functions[funcs[func_name]]
+            proj.analyses[Decompiler].prep()(func, cfg=cfg.model)
+            assert func.prototype is not None, func_name
+            assert isinstance(func.prototype.returnty, SimTypeBottom) is not returns, func_name
+
+    def test_go_second_result_word_not_taken_from_cgo_c_code(self):
+        # cgo's C code in a Go binary keeps the System V convention. _cgo_get_context_function returns one pointer in
+        # rax; its only caller, _cgo_release_context, reads rbx after the call, but rbx is its own callee-saved value
+        binary_path = os.path.join(test_location, "x86_64", "langdetect_go_dyn")
+        loader = cle.Loader(binary_path, auto_load_libs=False)
+        callee_sym = loader.find_symbol("_cgo_get_context_function")
+        caller_sym = loader.find_symbol("_cgo_release_context")
+        assert callee_sym is not None and caller_sym is not None
+        proj, _ = load_project_with_scoped_cfg(
+            binary_path, callee_sym.rebased_addr, extra_func_addrs=[caller_sym.rebased_addr], call_tree_depth=1
+        )
+        assert proj.is_go_binary
+        callee = proj.kb.functions[callee_sym.rebased_addr]
+        assert proj.analyses[FactCollector].prep()(callee).retval_size == 8
+        assert callee.prototype is not None and not isinstance(callee.prototype.returnty, SimTypeInt128)
+
+    def test_go_second_result_fills_the_first_result_register(self):
+        # Go gives each result a register of its own. unicode/utf8.decodeRuneInStringSlow returns (rune, int) and its
+        # rets write only the low halves (`mov eax, 0xfffd; mov ebx, 1; ret`). internal/poll.(*errNetClosing).Error
+        # returns a string whose pointer is below 4 GiB in this non-PIE binary (`lea rax, [rip + ...]; mov ebx, 0x20;
+        # ret`). On AArch64, runtime.allGsSnapshotSortedForGC returns ([]*g, int): the slice pointer is
+        # runtime.makeslice's result, and x1 is written after that call
+        for arch, binary, func_name in (
+            ("x86_64", "age-keygen-v1.3.1-linux-amd64", "unicode/utf8.decodeRuneInStringSlow"),
+            ("x86_64", "age-keygen-v1.3.1-linux-amd64", "internal/poll.(*errNetClosing).Error"),
+            ("aarch64", "age-v1.3.1-darwin-arm64", "runtime.allGsSnapshotSortedForGC"),
+        ):
+            binary_path = os.path.join(test_location, arch, "go", "corpus", binary)
+            loader = cle.Loader(binary_path, auto_load_libs=False)
+            sym = loader.find_symbol(func_name)
+            assert sym is not None, func_name
+            proj, _ = load_project_with_scoped_cfg(binary_path, sym.rebased_addr, call_tree_depth=1)
+            func = proj.kb.functions[sym.rebased_addr]
+            retval_size = proj.analyses[FactCollector].prep()(func).retval_size
+            assert retval_size is not None and retval_size > proj.arch.bytes, func_name
+            assert func.prototype is not None and isinstance(func.prototype.returnty, SimTypeInt128), func_name
+
+    def test_go_record_gives_a_second_result_the_return_block_does_not_write(self):
+        # Go's record declares two result registers or more for each of these, and none writes x1 in the block that
+        # returns. crypto/internal/fips140/sha256.(*Digest).AppendBinary returns ([]byte, error) and leaves the slice
+        # length in x1 from an earlier block; math/big.(*Int).QuoRem returns (*Int, *Int) and loads x1 in an earlier
+        # block; flag.funcValue.Set returns error, which is the result of the closure it calls (`blr x3; ret`)
+        binary_path = os.path.join(test_location, "aarch64", "go", "corpus", "age-v1.3.1-darwin-arm64")
+        loader = cle.Loader(binary_path, auto_load_libs=False)
+        for func_name in (
+            "crypto/internal/fips140/sha256.(*Digest).AppendBinary",
+            "math/big.(*Int).QuoRem",
+            "flag.funcValue.Set",
+        ):
+            sym = loader.find_symbol(func_name)
+            assert sym is not None, func_name
+            proj, _ = load_project_with_scoped_cfg(binary_path, sym.rebased_addr, call_tree_depth=1)
+            func = proj.kb.functions[sym.rebased_addr]
+            retval_size = proj.analyses[FactCollector].prep()(func).retval_size
+            assert retval_size is not None and retval_size > proj.arch.bytes, func_name
+            assert func.prototype is not None and isinstance(func.prototype.returnty, SimTypeInt128), func_name
+
+    def test_go_record_from_dwarf_counts_a_result_listed_twice_once(self):
+        # go1.22.5's DWARF lists the result of both functions twice. main.releaseAll is declared
+        # `func releaseAll(n int) int` (tests_src/go/defers.go) and runtime.(*_panic).nextFrame returns one bool
+        binary_path = os.path.join(test_location, "x86_64", "go", "go1.22.5", "defers")
+        loader = cle.Loader(binary_path, auto_load_libs=False)
+        for func_name in ("main.releaseAll", "runtime.(*_panic).nextFrame"):
+            sym = loader.find_symbol(func_name)
+            assert sym is not None, func_name
+            proj, _ = load_project_with_scoped_cfg(binary_path, sym.rebased_addr, call_tree_depth=1)
+            func = proj.kb.functions[sym.rebased_addr]
+            retval_size = proj.analyses[FactCollector].prep()(func).retval_size
+            assert retval_size is not None and retval_size <= proj.arch.bytes, func_name
+            assert func.prototype is not None and not isinstance(func.prototype.returnty, SimTypeInt128), func_name
+
+    def test_go_second_register_written_on_the_way_to_a_ret_is_not_a_second_result(self):
+        # rbx is scratch as well as Go's second result register. internal/runtime/maps.checkMasksAndShiftsAlignment
+        # and internal/bisect.(*dedup).seenLossy return a bool: the first does `lea rbx, [...]; or rax, rbx; sete al;
+        # ret`, the second uses ebx as a loop counter and a hash. runtime.addExtraM returns nothing and leaves an
+        # address in rbx (`lea rbx, [...]; lock xadd [rbx], edx`). Go's signature database declares one result or none
+        binary_path = os.path.join(test_location, "x86_64", "go", "corpus", "age-keygen-v1.3.1-linux-amd64")
+        loader = cle.Loader(binary_path, auto_load_libs=False)
+        for func_name in (
+            "internal/runtime/maps.checkMasksAndShiftsAlignment",
+            "internal/bisect.(*dedup).seenLossy",
+            "runtime.addExtraM",
+        ):
+            sym = loader.find_symbol(func_name)
+            assert sym is not None, func_name
+            proj, _ = load_project_with_scoped_cfg(binary_path, sym.rebased_addr, call_tree_depth=1)
+            func = proj.kb.functions[sym.rebased_addr]
+            retval_size = proj.analyses[FactCollector].prep()(func).retval_size
+            assert retval_size is None or retval_size <= proj.arch.bytes, func_name
+            assert func.prototype is not None and not isinstance(func.prototype.returnty, SimTypeInt128), func_name
+
+    def test_function_that_never_gets_back_to_its_caller_returns_no_float(self):
+        # glibc's err and errx are variadic and never return. On AArch64 each saves q0..q7 for its va_list, so q0 is
+        # among its inputs, and its only exit is a call to verr (verrx), which never returns either. With no ret and no
+        # tail jump there is no way back to hand q0 through, so the prototype is void, not double. Go's
+        # runtime.callbackasm on Windows is a table of calls into runtime.callbackasm1 and has no ret either
+        libc_path = os.path.join(test_location, "aarch64", "libc.so.6")
+        loader = cle.Loader(libc_path, auto_load_libs=False)
+        for func_name in ("err", "errx"):
+            sym = loader.find_symbol(func_name)
+            assert sym is not None, func_name
+            proj, _ = load_project_with_scoped_cfg(libc_path, sym.rebased_addr, include_plt=True)
+            func = proj.kb.functions[sym.rebased_addr]
+            assert not func.ret_sites and not func.jumpout_sites, func_name
+            assert func.prototype is not None and isinstance(func.prototype.returnty, SimTypeBottom), func_name
+
+        go_path = os.path.join(test_location, "x86_64", "windows", "langdetect_go.exe")
+        loader = cle.Loader(go_path, auto_load_libs=False)
+        sym = loader.find_symbol("runtime.callbackasm")
+        assert sym is not None
+        proj, _ = load_project_with_scoped_cfg(go_path, sym.rebased_addr, call_tree_depth=1)
+        func = proj.kb.functions[sym.rebased_addr]
+        assert func.prototype is not None
+        assert not isinstance(func.prototype.returnty, (SimTypeDouble, SimTypeFloat))
 
     def test_armhf_thumb_movcc(self):
         binary_path = os.path.join(test_location, "armhf", "amp_challenge_07.gcc")
@@ -1027,6 +1402,96 @@ class TestCallingConventionAnalysis(unittest.TestCase):
             thunk = proj.kb.functions[addr]
             assert type(thunk.calling_convention) is SimCCStdcall
             assert thunk.prototype is not None and len(thunk.prototype.args) == arg_count
+
+    def test_ret_site_outside_the_local_graph(self):
+        # Two functions whose tails overlap share the ret instruction: the block holding it belongs to
+        # the other function, so the transition into it leaves this one. Function.normalize() splits
+        # our block at that boundary and moves its return-site flag onto the shared block, which the
+        # local transition graph does not contain. Guessing the return type must survive that.
+        binary_path = os.path.join(test_location, "x86_64", "fauxware")
+        proj = angr.Project(binary_path, auto_load_libs=False)
+        cfg = proj.analyses.CFGFast(normalize=True)
+        func = cfg.functions[0x4007E0]  # __libc_csu_init
+        ret_block = func.ret_sites[0]
+        assert ret_block in func.graph
+
+        insn_addrs = proj.factory.block(ret_block.addr, size=ret_block.size).instruction_addrs
+        shared = BlockNode(insn_addrs[-1], ret_block.addr + ret_block.size - insn_addrs[-1])
+        entered_from = BlockNode(insn_addrs[-2], insn_addrs[-1] - insn_addrs[-2])
+        func.transit_to(entered_from, shared, outside=True, ins_addr=entered_from.addr)
+        func.normalize()
+        assert func.ret_sites == [shared]
+        assert shared not in func.graph
+
+        cca = proj.analyses.CallingConvention(func, cfg=cfg.model, analyze_callsites=False, collect_facts=True)
+        assert cca.prototype is not None
+
+    def test_callsite_args_exclude_indirect_call_target_register(self):
+        # each call jumps through the argument register after its last argument
+        cases = [
+            # BZ2_decompress: (strm->bzalloc)(strm->opaque, n, 1) through rcx
+            (
+                os.path.join(test_location, "x86_64", "decompiler", "decbench_bzip2_O2_noinline"),
+                0x40AE60,
+                [(0x40B133, 0x40B14E), (0x40C83E, 0x40C855)],
+                ["rdi", "rsi", "rdx"],
+            ),
+            # a three-argument call through r9 on Windows x64
+            (
+                os.path.join(
+                    test_location,
+                    "x86_64",
+                    "windows",
+                    "2ac79168ca17bfdbf70b591dc681114afc29f09aba0df978c3a7db6ed69a3b59",
+                ),
+                0x180011F4C,
+                [(0x180011F9F, 0x180011FA8)],
+                ["rcx", "rdx", "r8"],
+            ),
+        ]
+        for binary_path, caller_addr, callsites, expected_regs in cases:
+            proj, _ = load_project_with_scoped_cfg(binary_path, caller_addr, run_ccc=False)
+            for block_addr, call_insn_addr in callsites:
+                cca = proj.analyses.CallingConvention(
+                    None,
+                    analyze_callsites=True,
+                    caller_func_addr=caller_addr,
+                    callsite_block_addr=block_addr,
+                    callsite_insn_addr=call_insn_addr,
+                )
+                assert cca.cc is not None and cca.prototype is not None
+                assert _reg_names(cca.cc.arg_locs(cca.prototype)) == expected_regs, hex(call_insn_addr)
+
+    def test_callsite_args_after_indirect_call_target_register_are_kept(self):
+        # blx r1 after setting r0, the 64-bit pair r2:r3 and stack arguments: r1 is the register ARM skips before a
+        # 64-bit argument, and the compiler keeps the call target there
+        binary_path = os.path.join(test_location, "armel", "btrfs.ko")
+        proj, _ = load_project_with_scoped_cfg(binary_path, 0x457964, run_ccc=False)
+        cca = proj.analyses.CallingConvention(
+            None,
+            analyze_callsites=True,
+            caller_func_addr=0x457964,
+            callsite_block_addr=0x457A58,
+            callsite_insn_addr=0x457A74,
+        )
+        assert cca.cc is not None and cca.prototype is not None
+        locs = cca.cc.arg_locs(cca.prototype)
+        assert {"r0", "r2", "r3"} <= {loc.reg_name for loc in locs if isinstance(loc, SimRegArg)}
+        assert any(isinstance(loc, SimStackArg) for loc in locs)
+
+    def test_call_target_reg_on_riscv(self):
+        # the RISC-V lifter writes the target of c.jalr a5 (at 0x409406) to pc and jumps through pc
+        binary_path = os.path.join(test_location, "riscv", "borgbackup2-chunker.cpython-312-riscv64-linux-gnu.so")
+        proj, _ = load_project_with_scoped_cfg(binary_path, 0x4093E0, run_ccc=False)
+        cca = proj.analyses.CallingConvention(
+            None,
+            analyze_callsites=True,
+            caller_func_addr=0x4093E0,
+            callsite_block_addr=0x4093FE,
+            callsite_insn_addr=0x409406,
+        )
+        block = proj.kb.functions[0x4093E0].get_node(0x4093FE)
+        assert cca._call_target_reg_offset(block) == proj.arch.registers["a5"][0]  # pylint:disable=protected-access
 
     def test_amd64_mixed_int_fp_args_follow_library_prototype(self):
         # int and FP argument registers are separate sequences on SysV amd64; local functions named after libm

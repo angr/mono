@@ -2949,7 +2949,8 @@ class SimpleSolver:
             if ancestor == abstract_t2:
                 return t2
             return ancestor
-        if isinstance(abstract_t1, Struct) and isinstance(abstract_t2, Struct) and abstract_t1 == abstract_t2:
+        # Structs and floats are outside the integer lattice. Repeated bounds still agree.
+        if isinstance(abstract_t1, (Struct, Float)) and abstract_t1 == abstract_t2:
             return t1
         if t1 == unit:
             return t2
@@ -3496,14 +3497,29 @@ class SimpleSolver:
         if not typed or not self._is_scalar(typed[0]):
             return None
         elem = typed[0]
-        size = elem.size
+        try:
+            size = elem.size
+        except NotImplementedError:
+            return None
         for fld in typed[1:]:
-            if not self._is_scalar(fld) or fld.size != size:
+            if not self._is_scalar(fld):
+                return None
+            try:
+                fld_size = fld.size
+            except NotImplementedError:
+                return None
+            if fld_size != size:
                 return None
             if fld != elem:
                 # int8 and sint8 are the same element seen with and without a signedness clue
                 elem = self.meet(elem, fld)
-                if not isinstance(elem, (Int, Float)) or elem.size != size:
+                if not isinstance(elem, (Int, Float)):
+                    return None
+                try:
+                    elem_size = elem.size
+                except NotImplementedError:
+                    return None
+                if elem_size != size:
                     return None
         if any(off % size != 0 for off in fields) or any(off % size != 0 for off in ptr_offs):
             return None

@@ -115,18 +115,28 @@ class TestCfgfast(unittest.TestCase):
 
         self.cfg_fast_functions_check("x86_64", "cfg_0_pe", functions, function_features)
 
-    def test_arm_function_merge(self):
-        # function 0x7bb88 is created due to a data hint in another block. this function should be merged with the
-        # previous function 0x7ba84
+    def test_arm_pic_literal_is_not_a_code_pointer(self):
+        # 0x83824 loads the literal at 0x8392c, which is 0x7bb88, and 0x83828 adds pc to it: the
+        # word is a displacement to .got, not a pointer to 0x7bb88. 0x7bb88 is a bl in the middle
+        # of the function at 0x7ba84, and treating the literal as a pointer used to start a block
+        # there and split that function's basic block in two.
+        #
+        # This replaces test_arm_function_merge, which asserted that the block at 0x7bb88 exists and
+        # belongs to 0x7ba84 -- the merge that CFGBase._process_irrational_function_starts performs
+        # after the split. That was the regression test for #4226. There is nothing left to merge
+        # once the split does not happen: reverting the predicate #4226 widened to
+        # `1 <= len(func_0.block_addrs_set) <= 4` leaves the CFG here byte-identical.
 
         path = os.path.join(test_location, "armel", "tenda-httpd")
         proj = angr.Project(path, auto_load_libs=False)
 
         cfg = proj.analyses.CFGFast()
 
-        node_7bb88 = cfg.model.get_any_node(0x7BB88)
-        assert node_7bb88 is not None
-        assert node_7bb88.function_address == 0x7BA84
+        assert cfg.model.get_any_node(0x7BB88) is None
+        node = cfg.model.get_any_node(0x7BB88, anyaddr=True)
+        assert node is not None
+        assert node.addr == 0x7BB78
+        assert node.function_address == 0x7BA84
 
     @broken
     def test_busybox(self):
@@ -1549,6 +1559,33 @@ class TestCfgfast(unittest.TestCase):
         assert "_accepted" in func_names
         assert "_authenticate" in func_names
 
+    def test_static_archive_member_symbols(self):
+        path = os.path.join(
+            bin_location,
+            "tests_src",
+            "i2c_master_read-nucleol152re",
+            "mbed",
+            "TARGET_NUCLEO_L152RE",
+            "TOOLCHAIN_GCC_ARM",
+            "libmbed.a",
+        )
+        # at the default 1 MiB granularity, the members' Thumb calls cannot reach the extern object
+        proj = angr.Project(path, auto_load_libs=False, load_options={"rebase_granularity": 0x1000})
+        assert len(proj.loader.main_object.child_objects) > 1
+
+        cfg = proj.analyses.CFGFast()
+        ticker_data = proj.loader.find_symbol("get_lp_ticker_data")
+        assert ticker_data is not None
+        assert ticker_data.owner is not proj.loader.main_object.child_objects[0]
+        assert ticker_data.rebased_addr in cfg.kb.functions
+        member_func_addrs = {
+            sym.rebased_addr
+            for member in proj.loader.main_object.child_objects
+            for sym in member.symbols
+            if sym.is_function and not sym.is_import
+        }
+        assert member_func_addrs - set(cfg.kb.functions) == set()
+
     def test_syscalls_resolved_with_constant_propagation(self):
         for arch in ["x86", "x86_64"]:
             with self.subTest(arch=arch):
@@ -1649,6 +1686,31 @@ class TestCfgfast(unittest.TestCase):
             (0x4686A0, "_dl_runtime_resolve_xsavec"),
         ):
             assert addr in cfg.kb.functions, f"{name} at {addr:#x} was dropped"
+
+    def test_entry_function_ending_at_an_undecodable_byte_is_kept(self):
+        entry = 0x4686A0
+        proj = angr.Project(
+            os.path.join(test_location, "x86_64", "langdetect_gcc"),
+            auto_load_libs=False,
+            main_opts={"entry_point": entry},
+        )
+        assert proj.entry == entry
+
+        # VEX cannot lift this resolver, so its one-block graph ends at nodecode. Disable symbol seeding, then remove
+        # the symbol from the post-analysis exemption to exercise the loader entry as the authoritative source.
+        cfg = proj.analyses.CFGFast(
+            normalize=True,
+            regions=[(0x468000, 0x469000)],
+            symbols=False,
+            function_prologues=False,
+            eh_frame=False,
+        )
+
+        assert entry in cfg.kb.functions
+        assert len(cfg.kb.functions[entry].block_addrs_set) == 1
+        cfg._function_addresses_from_symbols.discard(entry)  # pylint:disable=protected-access
+        cfg.drop_bad_functions()
+        assert entry in cfg.kb.functions
 
     def _check_single_instruction_indirect_jump(self, data: bytes, arch: str | archinfo.Arch) -> None:
         # a lifter turns an instruction it cannot translate into a trap that leaves through a non-constant
@@ -1974,6 +2036,18 @@ class TestCfgfast(unittest.TestCase):
             func = kb.functions[func_addr]
             assert not next(iter(func.blocks)).capstone.insns
             assert func.is_alignment
+
+    def test_function_ending_in_an_undefined_instruction_is_kept(self):
+        # split-rust is stripped, so no symbol names these three functions, and the ud2 that ends each one is
+        # reached by a jump inside the function rather than as the fall-through of a call. Each is a real
+        # 200-300 byte function that drop_bad_functions() deletes outright, reading the ud2 that rustc emits
+        # for an unreachable path as the function running into data.
+        proj = angr.Project(os.path.join(test_location, "x86_64", "split-rust"), auto_load_libs=False)
+        cfg = proj.analyses.CFGFast(normalize=True)
+
+        for addr in (0x501610, 0x5019B0, 0x501B20):
+            assert addr in cfg.kb.functions, f"{addr:#x} was dropped"
+            assert cfg.model.get_any_node(addr) is not None, f"no block covers {addr:#x}"
 
 
 if __name__ == "__main__":

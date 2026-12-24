@@ -509,13 +509,19 @@ def switch_extract_bitwiseand_jumptable_info(last_stmt: ailment.Stmt.Jump) -> tu
             target = target.operand
             continue
         if isinstance(target, ailment.Expr.BinaryOp) and target.op == BinaryOpKind.Add:
-            if isinstance(target.operands[0], ailment.Expr.Const) and isinstance(target.operands[1], ailment.Expr.Load):
-                jump_addr_offset = target.operands[0].value
-                jumptable_load_addr = target.operands[1].addr
-                break
-            if isinstance(target.operands[1], ailment.Expr.Const) and isinstance(target.operands[0], ailment.Expr.Load):
-                jump_addr_offset = target.operands[1].value
-                jumptable_load_addr = target.operands[0].addr
+            offset, entry = target.operands
+            if not isinstance(offset, ailment.Expr.Const):
+                offset, entry = entry, offset
+            # A relative table may extend the loaded displacement before adding the base.
+            if (
+                isinstance(entry, ailment.Expr.Convert)
+                and entry.from_type == entry.to_type == ailment.Expr.Convert.TYPE_INT
+                and (entry.from_bits, entry.to_bits) in {(32, 64), (16, 32)}
+            ):
+                entry = entry.operand
+            if isinstance(offset, ailment.Expr.Const) and isinstance(entry, ailment.Expr.Load):
+                jump_addr_offset = offset.value
+                jumptable_load_addr = entry.addr
                 break
             return None
         if isinstance(target, ailment.Expr.Const):
@@ -788,11 +794,6 @@ def insert_node(parent, insert_location: str, node, node_idx: int, label=None):
         else:  # if insert_location == "after":
             seq = SequenceNode(parent.addr, nodes=[parent.node, node])
         parent.node = seq
-    elif isinstance(parent, MultiNode):
-        if insert_location == "before":
-            parent.nodes.insert(node_idx, node)
-        else:
-            parent.nodes.insert(node_idx + 1, node)
     elif isinstance(parent, ConditionNode):
         if node_idx == 0:
             # true node
@@ -817,8 +818,8 @@ def insert_node(parent, insert_location: str, node, node_idx: int, label=None):
             parent.condition_and_nodes[node_idx] = (cond, child_node)
         insert_node(child_node, insert_location, node, 0)
     elif isinstance(parent, SwitchCaseNode):
-        # note that this case will be hit only when the parent node is not a container, such as SequenceNode or
-        # MultiNode. we always need to create a new SequenceNode and replace the original node in place.
+        # note that this case will be hit only when the parent node is not a container such as a SequenceNode. we
+        # always need to create a new SequenceNode and replace the original node in place.
 
         if label == "switch_expr":
             raise TypeError("You cannot insert a node after an expression.")
@@ -907,6 +908,10 @@ def _merge_ail_nodes(graph, node_a: ailment.Block, node_b: ailment.Block) -> ail
     return new_node
 
 
+def _has_phi(block: ailment.Block) -> bool:
+    return any(is_phi_assignment(stmt) for stmt in block.statements)
+
+
 def to_ail_supergraph(transition_graph: networkx.DiGraph, allow_fake=False) -> networkx.DiGraph:
     """
     Takes an AIL graph and converts it into a AIL graph that treats calls and redundant jumps
@@ -935,8 +940,13 @@ def to_ail_supergraph(transition_graph: networkx.DiGraph, allow_fake=False) -> n
             type_ = transition_graph.edges[src, dst].get("type", None)
 
             if transition_graph.out_degree(src) == 1 and transition_graph.in_degree(dst) == 1:
-                # calls in the middle of blocks OR boring jumps
-                if (type_ == "fake_return") or (src.addr + src.original_size == dst.addr) or allow_fake:
+                # calls in the middle of blocks OR boring jumps. A block with phis stays a block of its own: merged
+                # into its predecessor, its phis would follow the predecessor's statements, and every phi of a block
+                # must come before every statement that is neither a label nor a phi. Such a block has one
+                # predecessor only when a pass removed or redirected its other in-edges.
+                if (
+                    (type_ == "fake_return") or (src.addr + src.original_size == dst.addr) or allow_fake
+                ) and not _has_phi(dst):
                     new_node = _merge_ail_nodes(transition_graph, src, dst)
                     # the merged node and its neighbors may now be mergeable
                     worklist.append(new_node)
@@ -1041,6 +1051,36 @@ def last_node(node: BaseNode | Block) -> BaseNode | ailment.Block | None:
     return node
 
 
+def holds_incomplete_switch_case(node) -> bool:
+    """
+    Whether node is an IncompleteSwitchCaseNode, or a container that holds one somewhere inside it.
+
+    A jump table dispatch that LoweredSwitchSimplifier has already folded into an
+    IncompleteSwitchCaseNode reaches the structuring schemas wrapped in whatever loop, sequence and
+    code nodes the enclosing region produced. A schema that would rebuild the switch out of the
+    graph has to see through those wrappers, because rebuilding it discards the folded node together
+    with all of its case nodes.
+
+    MultiNode is not walked: it holds blocks and nothing else.
+    """
+    stack = [node]
+    seen: set[int] = set()
+    while stack:
+        current = stack.pop()
+        if current is None or id(current) in seen:
+            continue
+        seen.add(id(current))
+        if isinstance(current, IncompleteSwitchCaseNode):
+            return True
+        if isinstance(current, CodeNode):
+            stack.append(current.node)
+        elif isinstance(current, LoopNode):
+            stack.append(current.sequence_node)
+        elif isinstance(current, SequenceNode):
+            stack.extend(current.nodes)
+    return False
+
+
 def first_nonlabel_node(seq: SequenceNode) -> BaseNode | ailment.Block | None:
     for node in seq.nodes:
         inner_node = node.node if isinstance(node, CodeNode) else node
@@ -1104,6 +1144,27 @@ def update_labels(graph: networkx.DiGraph, ail_manager: ailment.Manager):
     a graph where only _some_ of the nodes have labels.
     """
     return add_labels(remove_labels(graph), ail_manager)
+
+
+def fix_copied_node_labels(block: ailment.Block) -> None:
+    """
+    Rename the labels of a block that was copied under a new index: suffix each name with ``__<block.idx>`` (replacing
+    the suffix an earlier rename added) and set its ``block_idx`` tag to ``block.idx``. Without this, every copy keeps
+    the original's label name and ``(ins_addr, block_idx)`` key, which gotos use to find their label, so the copies
+    cannot be told apart and the same label can be printed more than once.
+    """
+    for i in range(len(block.statements)):  # pylint:disable=consider-using-enumerate
+        stmt = block.statements[i]
+        if isinstance(stmt, ailment.Stmt.Label):
+            new_name = stmt.name or f"Label_{stmt.tags['ins_addr']:x}"
+            if "block_idx" in stmt.tags:
+                suffix = f"__{stmt.tags['block_idx']}"
+                new_name = new_name.removesuffix(suffix)
+            else:
+                new_name = stmt.name
+            new_name += f"__{block.idx}"
+
+            block.statements[i] = ailment.Stmt.Label(stmt.idx, new_name, **{**stmt.tags, "block_idx": block.idx})
 
 
 def _flatten_structured_node(packed_node: SequenceNode | MultiNode) -> list[ailment.Block]:

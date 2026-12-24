@@ -26,7 +26,7 @@ from angr.knowledge_plugins.key_definitions import atoms
 from angr.rustylib.ailment import block_tmp_defs_uses  # pylint:disable=import-error
 from angr.rustylib.ailment import replace_and_build as replace_and_build_rust  # pylint:disable=import-error
 from angr.utils.ail import GraphVVarDefs, dirty_has_side_effects
-from angr.utils.ssa import has_reference_to_vvar
+from angr.utils.ssa import has_reference_to_vvar, place_after_phis
 
 from .block_walkers import HasCallExprWalker, HasCallNotification
 from .peephole_optimizations import (
@@ -388,6 +388,7 @@ class BlockSimplifier:
         """
         new_statements = block.statements[::]
         replaced = False
+        collapsed_phis: list[int] = []
 
         replacements_by_stmt: dict[int, list[tuple[AILCodeLocation, Expression, Expression]]] = defaultdict(list)
         for codeloc, repls in replacements.items():
@@ -471,6 +472,7 @@ class BlockSimplifier:
                             replaced = True
                             new_src = new
                             new_statements[codeloc.stmt_idx] = Assignment(stmt.idx, stmt.dst, new_src, **stmt.tags)
+                            collapsed_phis.append(codeloc.stmt_idx)
                             break
                         else:
                             r, new_src = stmt.src.replace(old, new)
@@ -524,7 +526,8 @@ class BlockSimplifier:
             return False, block
 
         new_block = block.copy()
-        new_block.statements = new_statements
+        # a phi that collapsed to a constant goes behind the phis that are left and the labels
+        new_block.statements = place_after_phis(new_statements, collapsed_phis)
         return True, new_block
 
     @staticmethod
@@ -554,25 +557,17 @@ class BlockSimplifier:
         return block.copy(statements=new_statements), True
 
     def _eliminate_dead_assignments(self, block) -> tuple[Block, bool]:
-        def _statement_has_calls(stmt: Statement) -> bool:
-            """
-            Check if a statement has any Call expressions.
-            """
+        def _can_discard(stmt: Statement) -> bool:
+            # A dead result does not imply that the statement computing it can go away.
+            if not isinstance(stmt, Assignment):
+                return False
+            if isinstance(stmt.src, DirtyExpression) and dirty_has_side_effects(stmt.src):
+                return False
             try:
-                _HAS_CALL_EXPR_WALKER.walk_statement(stmt)
+                _HAS_CALL_EXPR_WALKER.walk_expression(stmt.src)
             except HasCallNotification:
-                return True
-            return False
-
-        def _expression_has_calls(expr: Expression) -> bool:
-            """
-            Check if an expression has any Call expressions.
-            """
-            try:
-                _HAS_CALL_EXPR_WALKER.walk_expression(expr)
-            except HasCallNotification:
-                return True
-            return False
+                return False
+            return True
 
         new_statements = []
         if not block.statements:
@@ -590,29 +585,22 @@ class BlockSimplifier:
         for tmp_idx, used_at in tmp_use_stmts.items():
             if tmp_idx not in tmp_def_stmts:
                 continue
-            if used_at.issubset(dead_defs_stmt_idx):  # noqa:SIM102
-                # cannot remove this tmp if any use sites involve call expressions; this is basically a duplicate of
-                # the logic in the larger loop below
-                if all(not _statement_has_calls(block.statements[i]) for i in used_at):
-                    continue
+            if used_at.issubset(dead_defs_stmt_idx) and all(_can_discard(block.statements[i]) for i in used_at):
+                continue
             used_tmps.add(tmp_idx)
 
         # Remove dead assignments
         changed = False
         for idx, stmt in enumerate(block.statements):
             if isinstance(stmt, Assignment):
-                # tmps can't execute new code
                 if (isinstance(stmt.dst, Tmp) and stmt.dst.tmp_idx not in used_tmps) or idx in dead_defs_stmt_idx:
-                    # is it assigning to an unused tmp or a dead virgin?
+                    if _can_discard(stmt):
+                        changed = True
+                        continue
 
                     if isinstance(stmt.src, DirtyExpression) and dirty_has_side_effects(stmt.src):
                         # the result is dead but the helper touches memory; keep it as a statement
                         new_statements.append(DirtyStatement(self._ail_manager.next_atom(), stmt.src, **stmt.tags))
-                        changed = True
-                        continue
-
-                    # does .src involve any Call expressions? if so, we cannot remove it
-                    if not _expression_has_calls(stmt.src):
                         changed = True
                         continue
 
