@@ -23,8 +23,10 @@ from angr.analyses.reaching_definitions import ReachingDefinitionsAnalysis, get_
 from angr.calling_conventions import (
     SimCC,
     SimCCMicrosoftThiscall,
+    SimCCPowerPC64ELFv2,
     SimCCReturnFacts,
     SimCCS390X,
+    SimCCSyscall,
     SimFunctionArgument,
     SimRegArg,
     SimStackArg,
@@ -67,7 +69,7 @@ from angr.sim_type import (
 )
 from angr.sim_variable import SimRegisterVariable, SimStackVariable
 from angr.utils.constants import DEFAULT_STATEMENT
-from angr.utils.go_runtime import is_go_stack_growth_function
+from angr.utils.go_runtime import is_go_argless_deferreturn_function, is_go_stack_growth_function
 from angr.utils.ssa import get_reg_offset_base, get_reg_offset_base_and_size
 from angr.utils.vex import block_branch_ins_addr
 from angr.utils.x87 import X87StackModel
@@ -96,6 +98,8 @@ class CallSiteFact:
         self.return_value_used: bool = return_value_used
         self.return_fp_size: int | None = None  # 4=float, 8=double; None=integer/unknown
         self.args = []
+        # the register the call jumps through was the last argument candidate, and args leaves it out
+        self.call_target_dropped: bool = False
 
 
 class UpdateArgumentsOption:
@@ -250,9 +254,13 @@ class CallingConventionAnalysis(Analysis):
                     self.proto_from_symbol = True
                     return
 
-        if is_go_stack_growth_function(self.project, self._function):
-            # A stack-check preamble passes at most a closure context in a fixed register to a stack-growth stub, so
-            # we use a prototype without arguments
+        if is_go_stack_growth_function(self.project, self._function) or is_go_argless_deferreturn_function(
+            self.project, self._function
+        ):
+            # A stack-check preamble passes at most a closure context in a fixed register to a stack-growth stub, and
+            # Go declares runtime.deferreturn without parameters or results, so we use a prototype without arguments.
+            # Guessed from its body, deferreturn would return the two words that (*_panic).nextDefer returns before its
+            # exit, and every caller that returns right after calling deferreturn would inherit them
             cc_cls = self._forced_cc_cls() or default_cc_for_project(self.project)
             assert cc_cls is not None
             self.cc = cc_cls(self.project.arch)
@@ -306,7 +314,7 @@ class CallingConventionAnalysis(Analysis):
                         max_analyzing_callsites=1,
                         include_callsite_preds=include_callsite_preds,
                     )
-                    cc_cls = default_cc_for_project(self.project)
+                    cc_cls = default_cc_for_project(self.project, syscall=self._function.is_syscall)
                     cc = cc_cls(self.project.arch) if cc_cls is not None else None
                     prototype = None
                     if callsite_facts:
@@ -325,7 +333,7 @@ class CallingConventionAnalysis(Analysis):
                             callsite_facts,
                             update_arguments=update_arguments,
                         )
-                        if prototype.args:
+                        if prototype.args or any(fact.call_target_dropped for fact in callsite_facts):
                             break
                 self.cc = cc  # type: ignore
                 self.prototype = prototype  # type: ignore
@@ -451,29 +459,43 @@ class CallingConventionAnalysis(Analysis):
         )
         return SimTypeFunction(args, ret, variadic=machine_proto.variadic)
 
+    def _callsite_target_is_syscall(self) -> bool:
+        """Does the call at this call site target a syscall?"""
+        assert self.caller_func_addr is not None
+        try:
+            caller = self.kb.functions.get_by_addr(self.caller_func_addr)
+        except KeyError:
+            return False
+        target = caller.get_call_target(self.callsite_block_addr)
+        return target is not None and self.project.simos.is_syscall_addr(target)
+
     def _analyze_callsite_only(self):
         assert self.caller_func_addr is not None
         assert self.callsite_block_addr is not None
         assert self.callsite_insn_addr is not None
         cc, prototype = None, None
 
+        callee_is_syscall = self._callsite_target_is_syscall()
         for include_callsite_preds in [False, True]:
             fact = self._analyze_callsite(
                 self.caller_func_addr,
                 self.callsite_block_addr,
                 self.callsite_insn_addr,
                 include_preds=include_callsite_preds,
+                callee_is_syscall=callee_is_syscall,
             )
             if fact is None:
                 continue
             callsite_facts = [fact]
-            cc_cls = default_cc_for_project(self.project)
+            cc_cls = default_cc_for_project(self.project, syscall=callee_is_syscall)
             cc = cc_cls(self.project.arch) if cc_cls is not None else None
             prototype = SimTypeFunction([], None)
             prototype = self._adjust_prototype(
                 prototype, callsite_facts, update_arguments=UpdateArgumentsOption.AlwaysUpdate
             )
-            if prototype.args:
+            # a call block whose only argument was the call target ends the search, as it did while the target counted
+            # as an argument
+            if prototype.args or fact.call_target_dropped:
                 break
 
         self.cc = cc
@@ -664,6 +686,13 @@ class CallingConventionAnalysis(Analysis):
             language = project_language(self.project)
             # Go: the one convention the binary's Go release uses
             go_cc = go_cc_class_for_project(self.project) if language == "go" else None
+            candidates: list[type[SimCC]] | None = [go_cc] if go_cc is not None else None
+            if (
+                go_cc is None
+                and self.project.arch.name == "PPC64"
+                and default_cc_for_project(self.project) is SimCCPowerPC64ELFv2
+            ):
+                candidates = [SimCCPowerPC64ELFv2]
             cc = SimCC.find_cc(
                 self.project.arch,
                 full_input_args_copy,
@@ -672,7 +701,7 @@ class CallingConventionAnalysis(Analysis):
                 unused_hint=self._unused_args,
                 extra_pop=self._extra_pop,
                 language=language,
-                candidates=[go_cc] if go_cc is not None else None,
+                candidates=candidates,
                 ret_facts=ret_facts,
             )
 
@@ -751,6 +780,7 @@ class CallingConventionAnalysis(Analysis):
         caller_block_addr: int,
         call_insn_addr: int,
         include_preds: bool = False,
+        callee_is_syscall: bool = False,
     ) -> CallSiteFact | None:
         func = self.kb.functions[caller_addr]
         subgraph = self._generate_callsite_subgraph(func, caller_block_addr, include_preds=include_preds)
@@ -781,7 +811,9 @@ class CallingConventionAnalysis(Analysis):
             flavor=self._flavor,
         )
         # rda_model: Optional[ReachingDefinitionsModel] = self.kb.defs.get_model(caller.addr)
-        return self._collect_callsite_fact(caller_block, args_observation_point, rda.model, call_pred_addrs)
+        return self._collect_callsite_fact(
+            caller_block, args_observation_point, rda.model, call_pred_addrs, callee_is_syscall=callee_is_syscall
+        )
 
     def _callsite_args_observation_point(
         self, caller_block: BlockNode | ailment.Block, call_insn_addr: int
@@ -933,12 +965,16 @@ class CallingConventionAnalysis(Analysis):
         args_observation_point: ObservationPoint,
         rda: ReachingDefinitionsModel,
         call_pred_addrs: set[int],
+        callee_is_syscall: bool = False,
     ) -> CallSiteFact:
         fact = CallSiteFact(
             True,  # by default we treat all return values as used
         )
 
-        default_cc_cls = default_cc_for_project(self.project)
+        # Whose convention describes these argument slots: the syscall convention when this call
+        # site targets a syscall, or when the function being analyzed is itself one.
+        syscall = callee_is_syscall or (self._function is not None and self._function.is_syscall)
+        default_cc_cls = default_cc_for_project(self.project, syscall=syscall)
         if default_cc_cls is not None:
             cc: SimCC = default_cc_cls(self.project.arch)
             self._analyze_callsite_return_value_uses(cc, caller_block.addr, rda, fact)
@@ -1074,7 +1110,15 @@ class CallingConventionAnalysis(Analysis):
         temp_args: list[SimFunctionArgument | None] = []
         expected_args: list[SimFunctionArgument] = []
         for _ in range(30):  # at most 30 arguments
-            arg_loc = cc.next_arg(arg_session, default_type_cls().with_arch(self.project.arch))
+            try:
+                arg_loc = cc.next_arg(arg_session, default_type_cls().with_arch(self.project.arch))
+            except (TypeError, ValueError):
+                if not isinstance(cc, SimCCSyscall):
+                    raise
+                # SimCCX86LinuxSyscall and SimCCARMLinuxSyscall declare a fixed set of
+                # argument registers and refuse once those are spent instead of spilling,
+                # so for them out of locations means out of arguments.
+                break
             expected_args.append(arg_loc)
             if isinstance(arg_loc, SimRegArg):
                 reg_offset = self.project.arch.registers[arg_loc.reg_name][0]
@@ -1100,6 +1144,16 @@ class CallingConventionAnalysis(Analysis):
         else:
             fact.args = temp_args
 
+        # a last argument in the register an indirect call jumps through is the call target. Only the last one: before
+        # other arguments, that register may be one the convention skips, such as r1 before a 64-bit pair on ARM
+        if (
+            fact.args
+            and isinstance(fact.args[-1], SimRegArg)
+            and self.project.arch.registers[fact.args[-1].reg_name][0] == self._call_target_reg_offset(caller_block)
+        ):
+            fact.args = fact.args[:-1]
+            fact.call_target_dropped = True
+
         if len(fact.args) == 1 and isinstance(fact.args[0], SimRegArg) and isinstance(caller_block, BlockNode):
             # A sole register argument whose value is used in an arithmetic operation before the call is likely a
             # leftover value, so we do not treat it as an argument
@@ -1117,6 +1171,36 @@ class CallingConventionAnalysis(Analysis):
                     for d in defs
                 ):
                     fact.args = []
+
+    def _call_target_reg_offset(self, caller_block) -> int | None:
+        """
+        The offset of the register that the call ending the given block jumps through, or None.
+        """
+        size = caller_block.original_size if isinstance(caller_block, ailment.Block) else caller_block.size
+        if not size:
+            return None
+        try:
+            # unoptimized, so that a target the block loads itself stays a read of the register the call uses
+            irsb = self.project.factory.block(caller_block.addr, size=size, opt_level=0).vex
+        except SimTranslationError:
+            return None
+        if not isinstance(irsb.next, RdTmp):
+            return None
+        ip_offset = self.project.arch.ip_offset
+        tmp_data = {}
+        ip_data = None
+        for stmt in irsb.statements:
+            if isinstance(stmt, WrTmp):
+                tmp_data[stmt.tmp] = stmt.data
+                if stmt.tmp == irsb.next.tmp:
+                    data = stmt.data
+                    # the RISC-V lifter writes the target to pc and jumps through pc
+                    if isinstance(data, Get) and data.offset == ip_offset and isinstance(ip_data, RdTmp):
+                        data = tmp_data.get(ip_data.tmp)
+                    return data.offset if isinstance(data, Get) else None
+            elif isinstance(stmt, Put) and stmt.offset == ip_offset:
+                ip_data = stmt.data
+        return None
 
     def _adjust_prototype(
         self,
@@ -1331,7 +1415,8 @@ class CallingConventionAnalysis(Analysis):
     ) -> set[SimRegArg | SimStackArg]:
         """
         Normalize FP sub-registers (``xmm0lq`` -> ``xmm0``, ``s0`` -> ``d0``) so they match FP_ARG_REGS, and on
-        AMD64/X86 expand GPR sub-registers (``edi`` -> ``rdi``).
+        AMD64/X86/AArch64 expand GPR sub-registers (``edi`` -> ``rdi``, ``w0`` -> ``x0``), which ``SimCC._match``
+        would otherwise drop as registers that pass no argument.
 
         On S390X with ``for_matching``, also expand GPR sub-registers (``r2_32`` -> ``r2``) and move stack args that
         sit in the low half of a big-endian 8-byte slot (``[0xa4]``) to the slot (``[0xa0]``), which is what
@@ -1355,7 +1440,9 @@ class CallingConventionAnalysis(Analysis):
                         if arg not in new_input_args:
                             new_input_args.add(arg)
                         continue
-                elif a.size < self.project.arch.bytes and self.project.arch.name != "AARCH64":
+                elif a.size < self.project.arch.bytes:
+                    # On AArch64 the lifter reads all of x0 even for a 32-bit operation, so w0 is read only through
+                    # the footprint of a callee's 32-bit argument, such as the fd a syscall wrapper passes on.
                     full_reg_offset, full_reg_size = get_reg_offset_base_and_size(
                         reg_offset, self.project.arch, size=reg_size
                     )
@@ -2245,9 +2332,13 @@ class CallingConventionAnalysis(Analysis):
                 # This handles cases like fp_recursive where the FP return value is
                 # written in a predecessor block and the return block only does
                 # stack cleanup + ret.  We check both x87 PutI and vector register Put.
-                if not fpretval_updated:
+                # normalize() moves a split block's return-site flag onto the block that shares its
+                # end address, which may belong to another function, so a ret site is not always a
+                # node of the local transition graph.
+                local_graph = self._function.graph
+                if not fpretval_updated and ret_block in local_graph:
                     # First pass: direct predecessors (most common case + callee call detection)
-                    for pred in self._function.graph.predecessors(ret_block):
+                    for pred in local_graph.predecessors(ret_block):
                         try:
                             pred_irsb = self.project.factory.block(pred.addr, size=pred.size).vex
                         except SimTranslationError:

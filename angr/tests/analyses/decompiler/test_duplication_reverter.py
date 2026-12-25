@@ -4,16 +4,18 @@ from __future__ import annotations
 # pylint: disable=missing-class-docstring,no-self-use
 import os.path
 import unittest
-from unittest import TestCase
+from unittest import TestCase, mock
 
 import networkx
 
 import angr
 from angr.ailment import Block
-from angr.ailment.expression import Const
-from angr.ailment.statement import ConditionalJump, Jump, Label, Return
+from angr.ailment.expression import Call, Const
+from angr.ailment.statement import ConditionalJump, Jump, Label, Return, SideEffectStatement
 from angr.analyses.decompiler.decompiler import Decompiler
 from angr.analyses.decompiler.optimization_passes.duplication_reverter.duplication_reverter import DuplicationReverter
+from angr.analyses.decompiler.optimization_passes.duplication_reverter.errors import SAILRSemanticError
+from angr.utils.ail import is_phi_assignment
 from tests.common import bin_location, load_project_with_scoped_cfg
 
 # sub_401d30 has a duplicate candidate below a block that ends in a call whose callee may or may not return, so the
@@ -33,6 +35,48 @@ CANCEL_FUNC = 0x140003A50
 # just written.
 GZIP_BIN = os.path.join(bin_location, "tests", "x86_64", "gzip_gcc13.3.0_O2")
 GZIP_FUNC = 0x4111A0
+
+# _free_r stores the same pair of values on two paths (blocks 0x73e7 and 0x746f) ahead of a join block whose phi picks
+# the stored value. Merging the two copies of the stores leaves the join block with one predecessor.
+EFM32GG_BIN = os.path.join(bin_location, "tests", "armel", "efm32gg.elf")
+FREE_R_FUNC = 0x7395
+
+
+def _phi_behind_other_statements(block: Block) -> bool:
+    seen_other = False
+    for stmt in block.statements:
+        if is_phi_assignment(stmt):
+            if seen_other:
+                return True
+        elif not isinstance(stmt, Label):
+            seen_other = True
+    return False
+
+
+# sub_4073d0 ends in two calls to sub_406b78, one right after the other. sub_406b78 does not return, but CFGFast does
+# not resolve the first call's `jsr @r1` and keeps its fall-through edge, so in the graph the pass works on the first
+# call reaches the second, which has no successor. Merging the two raised StopIteration.
+FMTTEST_BIN = os.path.join(bin_location, "tests", "sh4", "fmttest")
+FMTTEST_FUNC = 0x4073D0
+
+
+class _CandidateCheck:
+    """The parts of DuplicationReverter that _is_valid_candidate uses, over a hand-built graph in one region."""
+
+    _regions_by_block_loc_cache = None
+    _regions_by_block_loc = DuplicationReverter._regions_by_block_loc
+    _share_subregion = DuplicationReverter._share_subregion
+    shared_common_conditional_dom = DuplicationReverter.shared_common_conditional_dom
+    is_valid_candidate = DuplicationReverter._is_valid_candidate
+
+    def __init__(self, graph):
+        class _ri:  # pylint:disable=invalid-name
+            regions_by_block_addrs = [[(block.addr, block.idx) for block in graph]]
+
+        self._ri = _ri
+        self.read_graph = self.write_graph = graph
+        self._entry_node_cache = {}
+        self._idom_cache = {}
 
 
 class TestDuplicationReverter(TestCase):
@@ -120,6 +164,97 @@ class TestDuplicationReverter(TestCase):
 
         dec = proj.analyses[Decompiler](func, cfg=cfg.model, preset="full")
         assert not dec.errors, [e.format() for e in dec.errors]
+        assert dec.codegen is not None and dec.codegen.text is not None
+
+    def test_a_join_block_left_with_one_predecessor_keeps_its_phi_first(self):
+        # Every phi of a block comes before every statement that is neither a label nor a phi. The join block used to
+        # be merged into the block that kept the stores, which put its phi behind them; SSA destruction then did not
+        # remove the phi and the code generator printed it.
+        proj, cfg = load_project_with_scoped_cfg(EFM32GG_BIN, FREE_R_FUNC, project_kwargs={"auto_load_libs": False})
+        out_graphs = []
+        analyze = DuplicationReverter._analyze
+
+        def _analyze(self, cache=None):
+            r = analyze(self, cache=cache)
+            if self.out_graph is not None:
+                out_graphs.append(self.out_graph)
+            return r
+
+        with mock.patch.object(DuplicationReverter, "_analyze", _analyze):
+            dec = proj.analyses[Decompiler].prep(fail_fast=True)(FREE_R_FUNC, cfg=cfg.model, preset="full")
+
+        assert out_graphs, "DuplicationReverter did not run"
+        misordered = [hex(block.addr) for graph in out_graphs for block in graph if _phi_behind_other_statements(block)]
+        assert not misordered
+        assert dec.codegen is not None and dec.codegen.text is not None
+        assert "Phi(" not in dec.codegen.text
+
+    def test_a_pass_that_skips_every_candidate_leaves_one_label_per_block(self):
+        # A candidate that cannot be merged is skipped, and the pass's output stays the graph it was given, labels and
+        # all. Adding the labels back then gave every block a second one, and the code generator printed a label twice
+        # wherever a goto led to it.
+        proj, cfg = load_project_with_scoped_cfg(EFM32GG_BIN, FREE_R_FUNC, project_kwargs={"auto_load_libs": False})
+        out_graphs = []
+        analyze = DuplicationReverter.analyze
+
+        def _analyze(self):
+            analyze(self)
+            if self.out_graph is not None:
+                out_graphs.append(self.out_graph)
+
+        def _skip(self, candidate):
+            raise SAILRSemanticError("skipped by the test")
+
+        with (
+            mock.patch.object(DuplicationReverter, "analyze", _analyze),
+            mock.patch.object(DuplicationReverter, "_construct_merged_candidate", _skip),
+        ):
+            dec = proj.analyses[Decompiler].prep(fail_fast=True)(FREE_R_FUNC, cfg=cfg.model, preset="full")
+
+        assert out_graphs, "DuplicationReverter kept no output graph"
+        doubled = [
+            hex(block.addr)
+            for graph in out_graphs
+            for block in graph
+            if sum(isinstance(stmt, Label) for stmt in block.statements) > 1
+        ]
+        assert not doubled
+        assert dec.codegen is not None and dec.codegen.text is not None
+
+    def test_blocks_are_candidates_only_when_neither_reaches_the_other(self):
+        # The merged block is followed by the dominator's condition, which stands for one block or the other; it cannot
+        # stand for a path that runs one block and then the other.
+        def _call(addr):
+            return SideEffectStatement(0, Call(0, Const(0, 0x2000, 64), args=[], bits=64), ins_addr=addr)
+
+        def _graph(first_jumps_to):
+            dom = Block(
+                0x1000,
+                4,
+                statements=[
+                    ConditionalJump(0, Const(0, 1, 1), Const(0, 0x1010, 64), Const(0, 0x1020, 64), ins_addr=0x1000)
+                ],
+            )
+            first = Block(0x1010, 8, statements=[_call(0x1010), Jump(0, Const(0, first_jumps_to, 64), ins_addr=0x1014)])
+            second = Block(0x1020, 8, statements=[_call(0x1020), Jump(0, Const(0, 0x1030, 64), ins_addr=0x1024)])
+            end = Block(0x1030, 4, statements=[Return(0, [], ins_addr=0x1030)])
+            blocks = {block.addr: block for block in (dom, first, second, end)}
+            graph = networkx.DiGraph()
+            for a, b in ((dom, first), (dom, second), (first, blocks[first_jumps_to]), (second, end)):
+                graph.add_edge(a, b)
+            return graph, first, second
+
+        graph, first, second = _graph(first_jumps_to=0x1030)
+        assert _CandidateCheck(graph).is_valid_candidate(first, second)
+
+        graph, first, second = _graph(first_jumps_to=0x1020)
+        assert not _CandidateCheck(graph).is_valid_candidate(first, second)
+        assert not _CandidateCheck(graph).is_valid_candidate(second, first)
+
+    def test_blocks_that_reach_each_other_are_not_merged(self):
+        proj = angr.Project(FMTTEST_BIN, auto_load_libs=False)
+        cfg = proj.analyses.CFGFast(normalize=True)
+        dec = proj.analyses[Decompiler].prep(fail_fast=True)(cfg.functions[FMTTEST_FUNC], cfg=cfg.model, preset="full")
         assert dec.codegen is not None and dec.codegen.text is not None
 
 

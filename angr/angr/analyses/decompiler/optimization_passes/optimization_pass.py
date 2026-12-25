@@ -19,7 +19,7 @@ from angr.analyses.decompiler.condition_processor import ConditionProcessor
 from angr.analyses.decompiler.counters import ControlFlowStructureCounter
 from angr.analyses.decompiler.goto_manager import Goto, GotoManager
 from angr.analyses.decompiler.structuring import RecursiveStructurer, SAILRStructurer
-from angr.analyses.decompiler.utils import add_labels, is_empty_node, remove_edges_in_ailgraph
+from angr.analyses.decompiler.utils import is_empty_node, remove_edges_in_ailgraph, update_labels
 from angr.rustylib.ailment import BinaryOpKind
 
 if TYPE_CHECKING:
@@ -219,7 +219,7 @@ class OptimizationPass(BaseOptimizationPass):
         seen = set()
 
         if start_node is None:
-            start_node = self._get_block(self._func.addr)
+            start_node = self._get_block(self.entry_node_addr[0], idx=self.entry_node_addr[1])
         if start_node is None:
             return
 
@@ -235,7 +235,10 @@ class OptimizationPass(BaseOptimizationPass):
             if depth is not None and node_depth >= depth:
                 continue
 
-            for succ in sorted(self._graph.successors(node), key=lambda x: (x.addr, x.idx if hasattr(x, "idx") else 0)):
+            for succ in sorted(
+                self._graph.successors(node),
+                key=lambda x: (x.addr, (-1 if x.idx is None else x.idx) if hasattr(x, "idx") else 0),
+            ):
                 if succ not in seen:
                     queue.append((node_depth + 1, succ))
 
@@ -583,9 +586,10 @@ class StructuringOptimizationPass(OptimizationPass):
         if self.out_graph is None:
             return
 
-        # since all checks have completed, add labels back out here
+        # since all checks have completed, add labels back out here. The output can still be the input graph with its
+        # labels, when every iteration skipped its candidate or the first one was rolled back, so drop those first.
         if self._readd_labels:
-            self.out_graph = add_labels(self.out_graph, self.manager)
+            self.out_graph = update_labels(self.out_graph, self.manager)
 
         if (
             self._require_structurable_graph
@@ -692,7 +696,7 @@ class StructuringOptimizationPass(OptimizationPass):
         structurable or not.
         """
         if readd_labels:
-            graph = add_labels(graph, self.manager)
+            graph = update_labels(graph, self.manager)
 
         remove_edges_in_ailgraph(graph, self._edges_to_remove)
 

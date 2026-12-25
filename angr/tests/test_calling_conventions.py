@@ -6,11 +6,21 @@ __package__ = __package__ or "tests"  # pylint:disable=redefined-builtin
 
 import os
 import struct
+from types import SimpleNamespace
 from unittest import TestCase, main
 
 import archinfo
 
-from angr import Project, calling_conventions, claripy, load_shellcode, types
+from angr import (
+    Project,
+    SimProcedure,
+    calling_conventions,
+    claripy,
+    exploration_techniques,
+    load_shellcode,
+    sim_type,
+    types,
+)
 from angr.calling_conventions import (
     SimArrayArg,
     SimCC,
@@ -27,6 +37,7 @@ from angr.calling_conventions import (
     SimCCN32LinuxSyscall,
     SimCCN64,
     SimCCN64LinuxSyscall,
+    SimCCPowerPC,
     SimCCRISCV64,
     SimCCS390X,
     SimCCStdcall,
@@ -42,10 +53,12 @@ from angr.calling_conventions import (
     SimTypeFunction,
     SimTypeInt,
     default_cc,
+    default_cc_for_project,
 )
-from angr.engines.pcode.cc import SimCCPARISC
+from angr.engines.pcode.cc import SimCCPARISC, SimCCSH4
 from angr.errors import AngrTypeError
 from angr.procedures import SIM_LIBRARIES
+from angr.procedures.definitions import SimLibrary
 from angr.sim_type import (
     SimCppClass,
     SimStruct,
@@ -54,6 +67,7 @@ from angr.sim_type import (
     SimTypeBottom,
     SimTypeChar,
     SimTypeDouble,
+    SimTypeInt128,
     SimTypeLongDouble,
     SimTypeLongLong,
     SimTypeNum,
@@ -90,6 +104,75 @@ class TestCallingConvention(TestCase):
         cc = SimCCMicrosoftAMD64(archinfo.ArchAMD64())
         self.assertEqual(cc.stack_space([]), 40)
         self.assertEqual(cc.stack_space([SimStackArg(40, 8)]), 80)
+
+    def test_powerpc64_default_cc_uses_elf_abi(self):
+        for path, expected_cc, expected_stack_offset in (
+            ("ppc64/fauxware", calling_conventions.SimCCPowerPC64, 0x70),
+            ("ppc64el/fauxware_static", calling_conventions.SimCCPowerPC64ELFv2, 0x60),
+        ):
+            project = Project(os.path.join(test_location, path), auto_load_libs=False)
+            cc = project.factory.cc()
+            assert type(cc) is expected_cc
+            assert default_cc_for_project(project, syscall=True) is calling_conventions.SimCCPowerPC64LinuxSyscall
+
+            prototype = SimTypeFunction([SimTypeLongLong()] * 10, SimTypeInt()).with_arch(project.arch)
+            locations = cc.arg_locs(prototype)
+            assert locations[7:] == [
+                SimRegArg("r10", 8),
+                SimStackArg(expected_stack_offset, 8),
+                SimStackArg(expected_stack_offset + 8, 8),
+            ]
+
+    def test_powerpc64_elfv2_call_state(self):
+        class NinthArgument(SimProcedure):
+            def run(self, *args):
+                return args[8]
+
+        project = Project(os.path.join(test_location, "ppc64el", "fauxware_static"), auto_load_libs=False)
+        addr = 0x10007AC8
+        args = list(range(1, 12))
+        prototype = SimTypeFunction([SimTypeLongLong()] * len(args), SimTypeLongLong()).with_arch(project.arch)
+        state = project.factory.call_state(addr, *args, prototype=prototype)
+        recovered = project.factory.cc().get_args(state, prototype)
+        assert [state.solver.eval_one(value) for value in recovered] == args
+        func = project.kb.functions.function(addr=addr, create=True)
+        for value, expected in ((9, True), (11, False)):
+            goal = exploration_techniques.CallFunctionGoal(
+                func, [None] * 8 + [(prototype.args[8], claripy.BVV(value, 64))]
+            )
+            assert goal.check_state(state) is expected
+
+        proc = NinthArgument(prototype=prototype)
+        assert state.solver.eval_one(proc.execute(state).ret_expr) == 9
+        library = SimLibrary()
+        library.add("ninth", NinthArgument, prototype=prototype)
+        project.hook(addr, library.get("ninth", project.arch))
+        result = project.factory.callable(addr, prototype=prototype)(*args)
+        assert isinstance(result, claripy.ast.BV) and result.concrete_value == 9
+
+        override = calling_conventions.SimCCPowerPC64(project.arch)
+        proc = library.get("ninth", project.arch)
+        proc.cc = override
+        project.hook(addr, proc, replace=True)
+        result = project.factory.callable(addr, prototype=prototype, cc=override)(*args)
+        assert isinstance(result, claripy.ast.BV) and result.concrete_value == 9
+
+    def test_powerpc64_archive_default_cc_uses_children_elf_abi(self):
+        arch = archinfo.ArchPPC64()
+        child = SimpleNamespace(arch=arch, is_ppc64_abiv2=True)
+        archive = SimpleNamespace(child_objects=[child])
+        project = SimpleNamespace(
+            arch=arch,
+            language_is_certain=False,
+            loader=SimpleNamespace(main_object=archive),
+            simos=SimpleNamespace(name="Linux"),
+        )
+
+        assert default_cc_for_project(project) is calling_conventions.SimCCPowerPC64ELFv2
+        archive.child_objects.append(SimpleNamespace(arch=arch, is_ppc64_abiv2=False))
+        assert default_cc_for_project(project) is calling_conventions.SimCCPowerPC64
+        archive.child_objects.clear()
+        assert default_cc_for_project(project) is calling_conventions.SimCCPowerPC64
 
     def test_arm_empty_struct_argument_uses_an_integer_slot(self):
         for arch, cc_cls in ((archinfo.ArchARM(), SimCCARM), (archinfo.ArchARMHF(), SimCCARMHF)):
@@ -479,6 +562,174 @@ class TestCallingConvention(TestCase):
             assert not cc.return_in_implicit_outparam(proto.returnty)
             assert len(cc.arg_locs(proto)) == 1
 
+    def _return_layout(self, cc, returnty):
+        ret_loc = cc.return_val(returnty)
+        if isinstance(ret_loc, SimReferenceArgument):
+            return ("by reference", ret_loc.ptr_loc, sorted(ret_loc.main_loc.get_footprint(), key=repr))
+        return sorted(ret_loc.get_footprint(), key=repr)
+
+    def test_systemv_amd64_returns_a_typeref_as_the_type_it_names(self):
+        # A C++ declaration names the classes it uses through the TypeRefs of the types store, so a callee can
+        # return a TypeRef. next_arg lays a TypeRef out as the type it names, and return_val must do the same:
+        # a std::vector<short> comes back through a hidden pointer in rdi, an int64_t in all of rax, a double
+        # in xmm0.
+        def vector():
+            return SimCppClass(
+                unique_name="std::vector<short>",
+                name="std::vector<short>",
+                members={
+                    "_M_start": SimTypePointer(types.SimTypeShort()),
+                    "_M_finish": SimTypePointer(types.SimTypeShort()),
+                    "_M_end_of_storage": SimTypePointer(types.SimTypeShort()),
+                },
+            )
+
+        named = [
+            ("int64_t", SimTypeLongLong),
+            ("real_t", SimTypeDouble),
+            ("pair_t", lambda: SimStruct({"x": SimTypeDouble(), "y": SimTypeDouble()}, name="pair")),
+            ("std::vector<short>", vector),
+            ("llvm::StringRef", lambda: SimCppClass(unique_name="StringRef", name="StringRef", members={}, size=32)),
+            ("unresolved", lambda: SimTypeRef("class Base::Type", SimCppClass)),
+        ]
+        arch = archinfo.ArchAMD64()
+        cc = SimCCSystemVAMD64(arch)
+        for name, make in named:
+            direct = make().with_arch(arch)
+            aliased = TypeRef(name, make()).with_arch(arch)
+            with self.assertNoLogs("angr.calling_conventions", level="ERROR"):
+                assert self._return_layout(cc, aliased) == self._return_layout(cc, direct), name
+                assert cc.return_in_implicit_outparam(aliased) == cc.return_in_implicit_outparam(direct), name
+                assert cc.arg_locs(SimTypeFunction([SimTypeInt()], aliased).with_arch(arch)) == cc.arg_locs(
+                    SimTypeFunction([SimTypeInt()], direct).with_arch(arch)
+                ), name
+
+        returned = TypeRef("std::vector<short>", vector()).with_arch(arch)
+        ret_loc = cc.return_val(returned)
+        assert isinstance(ret_loc, SimReferenceArgument)
+        assert ret_loc.ptr_loc == SimRegArg("rdi", 8)
+        assert cc.arg_locs(SimTypeFunction([SimTypeInt()], returned).with_arch(arch)) == [SimRegArg("rsi", 4)]
+        assert cc.return_val(TypeRef("int64_t", SimTypeLongLong()).with_arch(arch)) == SimRegArg("rax", 8)
+        assert cc.return_val(TypeRef("real_t", SimTypeDouble()).with_arch(arch)) == SimRegArg("xmm0", 8)
+
+    def test_arm_and_mips_o32_classify_every_register_scalar(self):
+        # Linux's prototypes pass a file descriptor as SimTypeFd, as in listen(fd_t, int). It is a SimTypeReg like
+        # SimTypeWideChar, and an enum is an integer too; SimCCSystemVAMD64._classify already says so.
+        for arch, cc_cls, regs in (
+            (archinfo.ArchARMEL(), SimCCARM, ["r0", "r1"]),
+            (archinfo.ArchARMHF(), SimCCARMHF, ["r0", "r1"]),
+            (archinfo.ArchMIPS32(), calling_conventions.SimCCO32, ["a0", "a1"]),
+        ):
+            cc = cc_cls(arch)
+            for scalar in (
+                types.SimTypeFd(),
+                types.SimTypeWideChar(),
+                types.SimTypeEnum({"A": 0, "B": 1}, name="choice"),
+            ):
+                proto = SimTypeFunction([scalar, SimTypeInt()], SimTypeInt()).with_arch(arch)
+                with self.assertNoLogs("angr.calling_conventions", level="ERROR"):
+                    locs = cc.arg_locs(proto)
+                assert len(locs) == len(regs), (cc_cls.__name__, scalar)
+                for loc, reg in zip(locs, regs):
+                    assert isinstance(loc, SimRegArg) and loc.reg_name == reg, (cc_cls.__name__, scalar)
+
+        # a float is a SimTypeReg as well, and still goes to a VFP register
+        cc = SimCCARMHF(archinfo.ArchARMHF())
+        proto = SimTypeFunction([types.SimTypeFloat(), SimTypeInt()], SimTypeInt()).with_arch(cc.arch)
+        assert cc.arg_locs(proto) == [SimRegArg("s0", 4), SimRegArg("r0", 4)]
+
+    @classmethod
+    def _locations(cls, loc):
+        # every location down to each field, with its register or stack slot, offset, size and is_fp
+        if isinstance(loc, SimRegArg):
+            return ("reg", loc.reg_name, loc.reg_offset, loc.size, loc.is_fp)
+        if isinstance(loc, SimStackArg):
+            return ("stack", loc.stack_offset, loc.size, loc.is_fp)
+        if isinstance(loc, SimStructArg):
+            return ("struct", {name: cls._locations(field) for name, field in loc.locs.items()})
+        if isinstance(loc, SimArrayArg):
+            return ("array", [cls._locations(elem) for elem in loc.locs])
+        if isinstance(loc, SimComboArg):
+            return ("combo", loc.is_fp, [cls._locations(piece) for piece in loc.locations])
+        if isinstance(loc, SimReferenceArgument):
+            return ("reference", cls._locations(loc.ptr_loc), cls._locations(loc.main_loc))
+        return repr(loc)
+
+    def _member_layout(self, cc, ty):
+        result = []
+        proto = SimTypeFunction([SimTypePointer(SimTypeChar()), ty, SimTypeInt()], ty).with_arch(cc.arch)
+        for what, layout in (("args", lambda: cc.arg_locs(proto)), ("ret", lambda: [cc.return_val(proto.returnty)])):
+            try:
+                result.append((what, [self._locations(loc) for loc in layout()]))
+            except Exception as e:  # pylint: disable=broad-exception-caught
+                result.append((what, f"{type(e).__name__}: {e}"))
+        return result
+
+    def test_a_typeref_member_is_laid_out_as_the_type_it_names(self):
+        # The members of a C++ class can be TypeRefs of the types store, as a top-level argument can, so
+        # struct { real_t x; real_t y; } must be passed and returned like struct { double x; double y; }.
+        def point():
+            return SimStruct({"x": SimTypeInt(), "y": SimTypeInt()}, name="point")
+
+        shapes = {
+            # with_arch takes two structs of one name in a prototype for the same type, so each shape has its own
+            "two ints": lambda w: SimStruct({"a": w("int_t", SimTypeInt), "b": w("int_t", SimTypeInt)}, name="pair"),
+            "int64": lambda w: SimStruct({"a": w("i64_t", SimTypeLongLong)}, name="wide"),
+            "two doubles": lambda w: SimStruct({"x": w("real_t", SimTypeDouble), "y": w("real_t", SimTypeDouble)}),
+            "int and double": lambda w: SimStruct({"a": w("int_t", SimTypeInt), "x": w("real_t", SimTypeDouble)}),
+            "nested struct": lambda w: SimStruct({"p": w("point_t", point), "c": w("int_t", SimTypeInt)}, name="outer"),
+            "array": lambda w: SimStruct({"v": SimTypeFixedSizeArray(w("int_t", SimTypeInt), 2)}, name="vec"),
+            "union": lambda w: SimUnion({"i": w("i64_t", SimTypeLongLong), "x": w("real_t", SimTypeDouble)}),
+        }
+
+        def plain(_name, make):
+            return make()
+
+        def named(name, make):
+            return TypeRef(name, make())
+
+        conventions = [
+            cls
+            for cls in vars(calling_conventions).values()
+            if isinstance(cls, type) and issubclass(cls, SimCC) and cls.ARCH is not None
+        ]
+        assert len(conventions) > 20, len(conventions)
+        for cls in sorted(conventions, key=lambda c: c.__name__):
+            arch_cls = cls.ARCH
+            assert arch_cls is not None
+            cc = cls(arch_cls())  # type: ignore[reportCallIssue]
+            for shape, make in shapes.items():
+                with self.assertNoLogs("angr.calling_conventions", level="ERROR"):
+                    aliased = self._member_layout(cc, make(named))
+                self.assertEqual(aliased, self._member_layout(cc, make(plain)), f"{cls.__name__} {shape}")
+
+        # Spelled out, so that a layout both spellings get wrong in the same way cannot pass the check above
+        arch = archinfo.ArchAMD64()
+        reals = shapes["two doubles"](named).with_arch(arch)
+        in_xmm = ("struct", {"x": ("reg", "xmm0", 0, 8, True), "y": ("reg", "xmm1", 0, 8, True)})
+        cc = SimCCSystemVAMD64(arch)
+        assert self._locations(cc.return_val(reals)) == in_xmm
+        proto = SimTypeFunction([reals, SimTypeInt()], SimTypeInt()).with_arch(arch)
+        assert [self._locations(loc) for loc in cc.arg_locs(proto)] == [in_xmm, ("reg", "rdi", 0, 4, False)]
+        wide = shapes["int64"](named).with_arch(arch)
+        assert self._locations(cc.return_val(wide)) == ("struct", {"a": ("reg", "rax", 0, 8, False)})
+        cc = SimCCMicrosoftAMD64(arch)
+        assert self._locations(cc.return_val(wide)) == ("struct", {"a": ("reg", "rax", 0, 8, False)})
+        arch = archinfo.ArchARMEL()
+        cc = SimCCARM(arch)
+        proto = SimTypeFunction([shapes["two ints"](named), shapes["int64"](named)], SimTypeInt()).with_arch(arch)
+        assert [self._locations(loc) for loc in cc.arg_locs(proto)] == [
+            ("struct", {"a": ("reg", "r0", 0, 4, False), "b": ("reg", "r1", 0, 4, False)}),
+            ("struct", {"a": ("combo", False, [("reg", "r2", 0, 4, False), ("reg", "r3", 0, 4, False)])}),
+        ]
+        arch = archinfo.ArchRISCV64()
+        cc = SimCCRISCV64(arch)
+        proto = SimTypeFunction([shapes["int and double"](named)], SimTypeInt()).with_arch(arch)
+        assert self._locations(cc.arg_locs(proto)[0]) == (
+            "struct",
+            {"a": ("reg", "a0", 0, 4, False), "x": ("reg", "fa0", 0, 8, True)},
+        )
+
     def _arg_layout(self, cc, arg_types):
         proto = SimTypeFunction(arg_types, SimTypeInt()).with_arch(cc.arch)
         try:
@@ -582,6 +833,17 @@ class TestCallingConvention(TestCase):
             n64 = self._mips_int_arg_locs(SimCCN64LinuxSyscall, archinfo.ArchMIPS64(endness), args)
             assert n32 == n64, f"{endness}: n32 {n32} != n64 {n64}"
 
+    def test_ppc32_double_argument_uses_the_full_fpr(self):
+        arch = archinfo.ArchPPC32()
+        cc = SimCCPowerPC(arch)
+
+        assert next(cc.fp_args) == SimRegArg("fpr1", 8)
+        proto = SimTypeFunction([SimTypeDouble(), SimTypeInt()], SimTypeInt()).with_arch(arch)
+        assert cc.arg_locs(proto) == [SimRegArg("fpr1", 8), SimRegArg("r3", 4)]
+
+        assert cc.arg_slot_size == 4
+        assert next(cc.memory_args) == SimStackArg(8, 4)
+
     def test_arm_linux_syscall_argument_registers(self):
         for endness in (archinfo.Endness.LE, archinfo.Endness.BE):
             arch = archinfo.ArchARM(endness=endness)
@@ -653,6 +915,143 @@ class TestCallingConvention(TestCase):
         assert isinstance(return_val, SimRegArg)
         assert return_val.reg_name == "eax"
 
+    def _mips_arg_locs_text(self, cc_cls, arch, arg_types) -> list[str]:
+        """Where each argument goes, rendered: `a0+0:8`, `[sp+0x20]:8`, `combo(...)`, `{x=...}`."""
+        proto = SimTypeFunction(arg_types, SimTypeInt()).with_arch(arch)
+        return [self._mips_loc_text(loc) for loc in cc_cls(arch).arg_locs(proto)]
+
+    def _mips_loc_text(self, loc) -> str:
+        if isinstance(loc, SimRegArg):
+            return f"{loc.reg_name}+{loc.reg_offset}:{loc.size}"
+        if isinstance(loc, SimStackArg):
+            return f"[sp+{loc.stack_offset:#x}]:{loc.size}"
+        if isinstance(loc, SimComboArg):
+            return "combo(" + ", ".join(self._mips_loc_text(x) for x in loc.locations) + ")"
+        if isinstance(loc, SimStructArg):
+            return "{" + ", ".join(f"{k}={self._mips_loc_text(v)}" for k, v in loc.locs.items()) + "}"
+        return repr(loc)
+
+    def test_mips_n64_places_a_128_bit_scalar_in_an_even_register_pair(self):
+        # gcc 14.3.0 -mabi=64 passes a 128-bit scalar in two consecutive argument registers starting
+        # on an even-numbered slot, so f(u64 x 3, __int128) uses a4:a5 and leaves a3 unused.
+        for endness in (archinfo.Endness.BE, archinfo.Endness.LE):
+            arch = archinfo.ArchMIPS64(endness)
+            assert self._mips_arg_locs_text(SimCCN64, arch, [SimTypeInt128()]) == ["combo(a0+0:8, a1+0:8)"]
+            assert self._mips_arg_locs_text(SimCCN64, arch, [SimTypeLongLong(), SimTypeInt128()]) == [
+                "a0+0:8",
+                "combo(a2+0:8, a3+0:8)",
+            ]
+            assert self._mips_arg_locs_text(SimCCN64, arch, [SimTypeLongLong()] * 3 + [SimTypeInt128()]) == [
+                "a0+0:8",
+                "a1+0:8",
+                "a2+0:8",
+                "combo(a4+0:8, a5+0:8)",
+            ]
+
+    def test_mips_n64_straddles_the_last_register_into_the_stack(self):
+        # An aggregate aligns to one slot, so f(u64 x 6, struct {u64 x 3}) puts the struct in a6, a7
+        # and the first stack slot rather than moving all of it to the stack.
+        three_words = SimStruct(
+            {"x": SimTypeLongLong(), "y": SimTypeLongLong(), "z": SimTypeLongLong()}, name="three_words"
+        )
+        args = [SimTypeLongLong()] * 6 + [three_words]
+        for endness in (archinfo.Endness.BE, archinfo.Endness.LE):
+            locs = self._mips_arg_locs_text(SimCCN64, archinfo.ArchMIPS64(endness), args)
+            assert locs[5] == "a5+0:8"
+            # The stack offset is where this convention's STACKARG_SP_BUFF puts the first stack
+            # slot, which this change does not touch; what matters here is the straddle.
+            assert locs[6].startswith("{x=a6+0:8, y=a7+0:8, z=[sp+")
+
+    def test_mips_n64_pads_a_16_byte_aligned_argument_past_the_last_register(self):
+        # The even-slot rule applies to the stack slots too: after seven 64-bit arguments the next
+        # slot is a7, which is odd, so gcc leaves a7 unused and passes the whole 128-bit value in
+        # the first two stack slots.
+        args = [SimTypeLongLong()] * 7 + [SimTypeInt128()]
+        for endness in (archinfo.Endness.BE, archinfo.Endness.LE):
+            locs = self._mips_arg_locs_text(SimCCN64, archinfo.ArchMIPS64(endness), args)
+            assert locs[6] == "a6+0:8"
+            assert locs[7] == "combo([sp+0x20]:8, [sp+0x28]:8)"
+
+    def test_mips_n64_passes_an_aggregate_by_value_in_slots(self):
+        # Nothing is passed by reference on n64: a 16-byte struct arrives in a0:a1 and a 24-byte one
+        # after a u64 in a1:a2:a3, each field at its own offset inside those slots.
+        two_words = SimStruct({"x": SimTypeLongLong(), "y": SimTypeLongLong()}, name="two_words")
+        three_words = SimStruct(
+            {"x": SimTypeLongLong(), "y": SimTypeLongLong(), "z": SimTypeLongLong()}, name="three_words"
+        )
+        for endness in (archinfo.Endness.BE, archinfo.Endness.LE):
+            arch = archinfo.ArchMIPS64(endness)
+            assert self._mips_arg_locs_text(SimCCN64, arch, [two_words]) == ["{x=a0+0:8, y=a1+0:8}"]
+            assert self._mips_arg_locs_text(SimCCN64, arch, [SimTypeLongLong(), three_words]) == [
+                "a0+0:8",
+                "{x=a1+0:8, y=a2+0:8, z=a3+0:8}",
+            ]
+
+    def test_mips_n64_packs_a_sub_slot_struct_field_at_its_own_offset(self):
+        # A 12-byte struct of three ints arrives in a0 and the leading four bytes of a1, which on
+        # big-endian is where the struct's bytes 8-11 sit: clang reads the third field with
+        # `dsra32 $2, $5, 0`.
+        three_ints = SimStruct({"a": SimTypeInt(), "b": SimTypeInt(), "c": SimTypeInt()}, name="three_ints")
+        for endness in (archinfo.Endness.BE, archinfo.Endness.LE):
+            arch = archinfo.ArchMIPS64(endness)
+            assert self._mips_arg_locs_text(SimCCN64, arch, [three_ints]) == ["{a=a0+0:4, b=a0+4:4, c=a1+0:4}"]
+
+    def test_mips_n64_leaves_a_floating_point_member_to_the_base_class(self):
+        # A slot holding one double travels in f12-f19, which SimCCN64 does not declare, so placing
+        # it in a general register would be wrong: clang reads `struct {double a; u64 b;}` as f12
+        # and a1.
+        with_double = SimStruct({"a": SimTypeDouble(), "b": SimTypeLongLong()}, name="with_double")
+        arch = archinfo.ArchMIPS64(archinfo.Endness.BE)
+        self.assertRaises(TypeError, self._mips_arg_locs_text, SimCCN64, arch, [with_double])
+
+    def _mips_base_and_override(self, cc, ty) -> tuple[str, str]:
+        """What SimCC.next_arg and the convention's own next_arg each do with one type."""
+        out = []
+        for method in (SimCC.next_arg, type(cc).next_arg):
+            try:
+                out.append(self._mips_loc_text(method(cc, cc.ArgSession(cc), ty.with_arch(cc.arch))))
+            except Exception as exc:  # pylint: disable=broad-exception-caught
+                out.append(f"{type(exc).__name__}: {exc}")
+        return out[0], out[1]
+
+    def test_mips_n64_hands_an_aggregate_with_no_layout_back_to_the_base_class(self):
+        # An opaque class has a size and no members to place, and SimStruct.offsets silently drops a
+        # member with no size, so laying that struct out would raise KeyError out of
+        # refine_locs_with_struct_type. SimCCN64 declines both and lets the base class answer, so
+        # what this asserts is the delegation: whatever SimCC does with them, n64 does the same.
+        # Asserting the refusal itself would break whoever teaches the base class to place one.
+        cc = SimCCN64(archinfo.ArchMIPS64(archinfo.Endness.BE))
+        for ty in (
+            SimCppClass(unique_name="Opaque", name="Opaque", members={}, size=32),
+            SimStruct({"a": SimTypeLongLong(), "b": SimTypeBottom()}, name="unsized"),
+            SimStruct({"a": SimTypeDouble(), "b": SimTypeLongLong()}, name="with_double"),
+        ):
+            base, override = self._mips_base_and_override(cc, ty)
+            assert base == override, f"{ty}: base {base} != n64 {override}"
+
+    def test_mips_n64_declines_a_wide_argument_after_a_floating_point_one(self):
+        # FP_ARG_REGS is empty, so the base class spends a stack slot on a double while a0-a7 are
+        # still free. The slot sequence this convention walks no longer describes the session, so it
+        # declines rather than guessing: any slot it picked for the wide value would depend on where
+        # the double went, which this convention cannot say.
+        arch = archinfo.ArchMIPS64(archinfo.Endness.BE)
+        self.assertRaises(ValueError, self._mips_arg_locs_text, SimCCN64, arch, [SimTypeDouble(), SimTypeInt128()])
+
+    def test_mips_n32_places_a_wide_argument_like_n64(self):
+        # n32 uses the same 64-bit argument slots in a register file archinfo calls 32-bit, so the
+        # slots have to be split into words before a struct is laid out across them.
+        two_words = SimStruct({"x": SimTypeLongLong(), "y": SimTypeLongLong()}, name="two_words")
+        for endness in (archinfo.Endness.BE, archinfo.Endness.LE):
+            n32_arch = archinfo.ArchMIPSN32(endness)
+            n64_arch = archinfo.ArchMIPS64(endness)
+            assert self._mips_arg_locs_text(SimCCN32, n32_arch, [SimTypeInt128()]) == [
+                "combo(a0+0:4, a0+4:4, a1+0:4, a1+4:4)"
+            ]
+            assert self._mips_arg_locs_text(SimCCN32, n32_arch, [two_words]) == [
+                "{x=combo(a0+0:4, a0+4:4), y=combo(a1+0:4, a1+4:4)}"
+            ]
+            assert self._mips_arg_locs_text(SimCCN64, n64_arch, [two_words]) == ["{x=a0+0:8, y=a1+0:8}"]
+
     def test_x86_cdecl_array_and_union_return(self):
         arch = archinfo.arch_from_id("x86")
         conventions = (SimCCCdecl(arch), SimCCMicrosoftCdecl(arch), SimCCStdcall(arch))
@@ -704,6 +1103,79 @@ class TestCallingConvention(TestCase):
                     cc.return_val(unrepresentable)
                 assert cc.return_in_implicit_outparam(unrepresentable) is False
 
+    def test_armhf_vfp_argument_allocation(self):
+        arch = archinfo.ArchARMHF()
+        cc = SimCCARMHF(arch)
+
+        proto = SimTypeFunction(
+            [sim_type.SimTypeFloat(), SimTypeDouble(), sim_type.SimTypeFloat(), SimTypeInt()], SimTypeInt()
+        ).with_arch(arch)
+        first_float, double, backfilled_float, integer = cc.arg_locs(proto)
+        assert first_float == SimRegArg("s0", 4)
+        assert isinstance(double, SimComboArg)
+        assert double.locations == [SimRegArg("s2", 4), SimRegArg("s3", 4)]
+        assert backfilled_float == SimRegArg("s1", 4)
+        assert integer == SimRegArg("r0", 4)
+
+        proto = SimTypeFunction(
+            [
+                *[sim_type.SimTypeFloat() for _ in range(15)],
+                SimTypeDouble(),
+                sim_type.SimTypeFloat(),
+                SimTypeInt(),
+            ],
+            SimTypeInt(),
+        ).with_arch(arch)
+        locs = cc.arg_locs(proto)
+        assert locs[:15] == [SimRegArg(f"s{i}", 4) for i in range(15)]
+        assert isinstance(locs[15], SimComboArg)
+        assert [(loc.stack_offset, loc.size) for loc in locs[15].locations] == [(0, 4), (4, 4)]
+        assert locs[16] == SimStackArg(8, 4)
+        assert locs[16].size == 4
+        assert locs[17] == SimRegArg("r0", 4)
+
+        proto = SimTypeFunction(
+            [
+                SimTypeInt(),
+                *[sim_type.SimTypeFloat() for _ in range(15)],
+                SimTypeDouble(),
+                sim_type.SimTypeFloat(),
+                SimTypeInt(),
+            ],
+            SimTypeInt(),
+        ).with_arch(arch)
+        locs = cc.arg_locs(proto)
+        assert locs[0] == SimRegArg("r0", 4)
+        assert locs[1:16] == [SimRegArg(f"s{i}", 4) for i in range(15)]
+        assert isinstance(locs[16], SimComboArg)
+        assert [(loc.stack_offset, loc.size) for loc in locs[16].locations] == [(0, 4), (4, 4)]
+        assert locs[17] == SimStackArg(8, 4)
+        assert locs[18] == SimRegArg("r1", 4)
+
+        proto = SimTypeFunction(
+            [*[sim_type.SimTypeFloat() for _ in range(17)], SimTypeDouble()], SimTypeInt()
+        ).with_arch(arch)
+        locs = cc.arg_locs(proto)
+        assert locs[:16] == [SimRegArg(f"s{i}", 4) for i in range(16)]
+        assert locs[16] == SimStackArg(0, 4)
+        assert locs[16].size == 4
+        assert isinstance(locs[17], SimComboArg)
+        assert [(loc.stack_offset, loc.size) for loc in locs[17].locations] == [(8, 4), (12, 4)]
+
+        proto = SimTypeFunction(
+            [SimTypeDouble(), SimTypeInt(), SimTypeDouble(), sim_type.SimTypeFloat(), SimTypeInt()],
+            SimTypeInt(),
+            variadic=True,
+        ).with_arch(arch)
+        locs = cc.arg_locs(proto)
+        assert isinstance(locs[0], SimComboArg)
+        assert locs[0].locations == [SimRegArg("r0", 4), SimRegArg("r1", 4)]
+        assert locs[1] == SimRegArg("r2", 4)
+        assert isinstance(locs[2], SimComboArg)
+        assert [(loc.stack_offset, loc.size) for loc in locs[2].locations] == [(0, 4), (4, 4)]
+        assert locs[3] == SimStackArg(8, 4)
+        assert locs[4] == SimStackArg(12, 4)
+
     def test_microsoft_fastcall_aggregate_return(self):
         # Regression test: __fastcall changes how arguments are passed, not how values are returned.
         # Without a return_val override the base class refuses every aggregate return type, and a
@@ -753,6 +1225,219 @@ class TestCallingConvention(TestCase):
             ty = types.SimTypeInt(signed=signed).with_arch(p.arch)
             bv = SimCC._standardize_value(arg, ty, state, None)
             assert state.solver.eval(bv) == expected & 0xFFFFFFFF, value
+
+    def test_return_too_wide_for_one_register_names_the_convention(self):
+        # AArch64 declares no OVERFLOW_RETURN_VAL, so a 128-bit return does not fit; the error must name
+        # the convention and the missing attribute.
+        arch = archinfo.arch_from_id("aarch64")
+        cc = SimCCAArch64(arch)
+        with self.assertRaises(AngrTypeError) as caught:
+            cc.return_val(SimTypeNum(128).with_arch(arch))
+        message = str(caught.exception)
+        assert "SimCCAArch64" in message
+        assert "OVERFLOW_RETURN_VAL" in message
+
+    def test_microsoft_amd64_array_return(self):
+        # Regression test: an array is an aggregate, and the Microsoft x64 convention returns one the
+        # way it returns a struct of the same size. Only return_val said otherwise, so a caller of a
+        # function whose recovered return type was an array decompiled to nothing. The sizes are the
+        # ones type inference produced on a real Windows x86-64 binary: unsigned int[2] and [4].
+        arch = archinfo.ArchAMD64()
+        cc = SimCCMicrosoftAMD64(arch)
+
+        small = SimTypeFixedSizeArray(SimTypeInt(), 2).with_arch(arch)
+        large = SimTypeFixedSizeArray(SimTypeInt(), 4).with_arch(arch)
+        small_struct = SimStruct({"a": SimTypeInt(), "b": SimTypeInt()}, name="two").with_arch(arch)
+        large_struct = SimStruct({f"f{i}": SimTypeInt() for i in range(4)}, name="four").with_arch(arch)
+
+        # Eight bytes come back in RAX, one element per half -- the same two locations a struct of
+        # the same layout gets. Compared as locations, not as footprints: SimStructArg.get_footprint
+        # coalesces a register's pieces into one span and SimArrayArg.get_footprint does not, so the
+        # footprints differ for identical placements.
+        small_ret = cc.return_val(small)
+        small_struct_ret = cc.return_val(small_struct)
+        assert isinstance(small_ret, SimArrayArg)
+        assert isinstance(small_struct_ret, SimStructArg)
+        assert small_ret.locs == [SimRegArg("rax", 4, 0), SimRegArg("rax", 4, 4)]
+        assert small_ret.locs == list(small_struct_ret.locs.values())
+        assert cc.return_in_implicit_outparam(small) is False
+
+        # Sixteen bytes do not fit, so the caller passes a hidden pointer in RCX and the callee
+        # returns it in RAX. Both are the struct's answer for the same size.
+        large_ret = cc.return_val(large)
+        returned = cc.return_val(large, perspective_returned=True)
+        large_struct_ret = cc.return_val(large_struct)
+        assert isinstance(large_ret, SimReferenceArgument)
+        assert isinstance(returned, SimReferenceArgument)
+        assert isinstance(large_struct_ret, SimReferenceArgument)
+        assert large_ret.ptr_loc == SimRegArg("rcx", 8)
+        assert returned.ptr_loc == SimRegArg("rax", 8)
+        assert isinstance(large_ret.main_loc, SimArrayArg)
+        assert isinstance(large_struct_ret.main_loc, SimStructArg)
+        assert [(loc, loc.size) for loc in large_ret.main_loc.locs] == [
+            (loc, loc.size) for loc in large_struct_ret.main_loc.locs.values()
+        ]
+        assert cc.return_in_implicit_outparam(large) is True
+
+        # return_in_implicit_outparam already answered True for the array before this change, so
+        # arg_locs was shifting the declared arguments along for a return value return_val refused
+        # to place. The two now agree: the hidden pointer takes RCX and the arguments follow it.
+        proto = SimTypeFunction([SimTypeInt(), SimTypeInt()], large).with_arch(arch)
+        assert [list(loc.get_footprint()) for loc in cc.arg_locs(proto)] == [
+            [SimRegArg("rdx", 4)],
+            [SimRegArg("r8", 4)],
+        ]
+
+        # An array with no size has no layout to give, and the base class's refusal is the answer.
+        # SimTypeArray.size is 0 rather than None for a length-less array and that 0 propagates
+        # outwards, so a sized array holding an unsized one is refused as well.
+        unsized = SimTypeFixedSizeArray(SimTypeInt(), None).with_arch(arch)
+        nested = SimTypeFixedSizeArray(unsized, 2).with_arch(arch)
+        assert (unsized.size, nested.size) == (0, 0)
+        for ty in (unsized, nested):
+            with self.assertRaises(AngrTypeError):
+                cc.return_val(ty)
+
+    def _sh4_arg_locs(self, arg_types):
+        arch = SimCCSH4.ARCH()
+        proto = SimTypeFunction(arg_types, SimTypeInt()).with_arch(arch)
+        return SimCCSH4(arch).arg_locs(proto)
+
+    def test_sh4_passes_an_opaque_class_in_one_register(self):
+        # Regression test: an opaque C++ class -- a class with a size and no members, which is what
+        # a demangled callee name gives every class type angr cannot resolve, enums included -- is
+        # one word wide and belongs in one argument register. The base SimCC.next_arg refuses every
+        # aggregate outright, so decompiling an SH4 call with such an argument raised
+        # "doesn't know how to store aggregate type" and emitted nothing for the whole function.
+        opaque = SimCppClass(unique_name="class opaque_t", name="class opaque_t", members={}, size=32)
+        locs = self._sh4_arg_locs([SimTypePointer(SimTypeChar()), opaque, SimTypeInt()])
+        assert locs == [SimRegArg("r4", 4), SimRegArg("r5", 4), SimRegArg("r6", 4)]
+
+    def test_sh4_covers_every_word_of_an_opaque_aggregate(self):
+        # refine_locs_with_struct_type walks a struct field by field only when it has fields and
+        # treats anything else as one 32-bit integer. An opaque class wider than a word is that
+        # shape, so without care its location covers its first word while next_arg has taken a slot
+        # per word, and every word after the first has nowhere to live.
+        wide = SimCppClass(unique_name="class opaque64_t", name="class opaque64_t", members={}, size=64)
+        locs = self._sh4_arg_locs([SimTypeInt(), wide, SimTypeInt()])
+        assert locs[0] == SimRegArg("r4", 4)
+        assert isinstance(locs[1], SimComboArg)
+        assert locs[1].locations == [SimRegArg("r5", 4), SimRegArg("r6", 4)]
+        assert locs[2] == SimRegArg("r7", 4)
+
+        # Five bytes take two words, not one: the slot count is a ceiling.
+        odd = SimCppClass(unique_name="class opaque40_t", name="class opaque40_t", members={}, size=40)
+        odd_locs = self._sh4_arg_locs([SimTypeInt(), odd, SimTypeInt()])
+        assert isinstance(odd_locs[1], SimComboArg)
+        assert odd_locs[1].locations == [SimRegArg("r5", 4), SimRegArg("r6", 1)]
+        assert odd_locs[2] == SimRegArg("r7", 4)
+
+    def test_sh4_passes_an_opaque_union_in_one_register(self):
+        # A union with no concretely sized member is one word wide, so it belongs in one argument
+        # register. The layout has to come from that width rather than from the members, which is
+        # what test_arg_locs_union_without_sized_members above pins down for the size itself.
+        for union in (
+            SimUnion({}, name="empty"),
+            SimUnion({"member": SimTypeBottom()}, name="bottom"),
+            SimUnion({"member": SimTypeRef("opaque", SimStruct)}, name="reference"),
+        ):
+            locs = self._sh4_arg_locs([SimTypeInt(), union, SimTypeInt()])
+            assert locs == [SimRegArg("r4", 4), SimRegArg("r5", 4), SimRegArg("r6", 4)], union.name
+
+    def test_sh4_integer_arguments_fill_r4_through_r7(self):
+        # The SH ELF ABI has four integer argument registers; the fifth argument is the first to
+        # land on the stack.
+        locs = self._sh4_arg_locs([SimTypeInt()] * 6)
+        assert locs == [
+            SimRegArg("r4", 4),
+            SimRegArg("r5", 4),
+            SimRegArg("r6", 4),
+            SimRegArg("r7", 4),
+            SimStackArg(0, 4),
+            SimStackArg(4, 4),
+        ]
+
+    def test_sh4_passes_a_64_bit_scalar_in_a_register_pair(self):
+        # A wide scalar takes consecutive words, least significant first, and is not aligned to an
+        # even register: in f(int, long long, int) the second argument is the pair r5:r6 and the
+        # third still gets r7. Checked against code gcc 10.5.0 emits for a little-endian SuperH
+        # target, where a function of exactly this shape reads its 64-bit argument out of r5 and r6.
+        locs = self._sh4_arg_locs([SimTypeInt(), SimTypeLongLong(), SimTypeInt()])
+        assert locs[0] == SimRegArg("r4", 4)
+        assert isinstance(locs[1], SimComboArg)
+        assert locs[1].locations == [SimRegArg("r5", 4), SimRegArg("r6", 4)]
+        assert locs[2] == SimRegArg("r7", 4)
+
+    def test_sh4_splits_a_wide_scalar_across_the_last_register_and_the_stack(self):
+        # With three words already spoken for, a 64-bit fourth argument gets the one register that is
+        # left and the stack for its other half, and the argument after it follows on the stack. That
+        # is what gcc 10.5.0 emits: in one measured callee the low half arrives in r7 and the high
+        # half in the first stack slot.
+        locs = self._sh4_arg_locs([SimTypeInt(), SimTypeInt(), SimTypeInt(), SimTypeLongLong(), SimTypeInt()])
+        assert locs[:3] == [SimRegArg("r4", 4), SimRegArg("r5", 4), SimRegArg("r6", 4)]
+        assert isinstance(locs[3], SimComboArg)
+        assert locs[3].locations == [SimRegArg("r7", 4), SimStackArg(0, 4)]
+        assert locs[4] == SimStackArg(4, 4)
+
+    def test_sh4_lays_an_aggregate_out_in_the_same_slots_as_a_scalar(self):
+        # An aggregate takes one slot per word from the same sequence, so a two-word struct after one
+        # int is r5:r6, and after three ints it takes the register that is left and continues on the
+        # stack, exactly as the 64-bit scalar above does. One rule for both kinds: nothing measured
+        # on these objects distinguishes them, and a split that applied to one and not the other
+        # would place later arguments differently for no reason anybody can point at.
+        pair = SimStruct({"lo": SimTypeInt(), "hi": SimTypeInt()}, name="pair")
+
+        fits = self._sh4_arg_locs([SimTypeInt(), pair, SimTypeInt()])
+        assert fits[0] == SimRegArg("r4", 4)
+        assert isinstance(fits[1], SimStructArg)
+        assert list(fits[1].locs.values()) == [SimRegArg("r5", 4), SimRegArg("r6", 4)]
+        assert fits[2] == SimRegArg("r7", 4)
+
+        spills = self._sh4_arg_locs([SimTypeInt(), SimTypeInt(), SimTypeInt(), pair, SimTypeInt()])
+        assert isinstance(spills[3], SimStructArg)
+        assert list(spills[3].locs.values()) == [SimRegArg("r7", 4), SimStackArg(0, 4)]
+        assert spills[4] == SimStackArg(4, 4)
+
+    def test_sh4_passes_an_array_argument_as_a_pointer(self):
+        # An array argument decays to a pointer to its element type before anything else, the same
+        # hack SimCC.next_arg applies, so it takes one word whatever the array's length rather than
+        # asking for one word per element.
+        locs = self._sh4_arg_locs([SimTypeFixedSizeArray(SimTypeInt(), 4), SimTypeInt()])
+        assert locs == [SimRegArg("r4", 4), SimRegArg("r5", 4)]
+
+    def test_sh4_leaves_a_floating_point_argument_to_the_base_class(self):
+        # This class declares no FP_ARG_REGS, so a float of any width goes back to SimCC.next_arg
+        # rather than being laid out word by word in the integer registers: a double takes two stack
+        # words and the integer argument after it still gets r4. The SH ABI passes these in fr4-fr11
+        # and dr4-dr10, which is a separate change with its own evidence.
+        locs = self._sh4_arg_locs([SimTypeDouble(), SimTypeInt()])
+        assert isinstance(locs[0], SimComboArg)
+        assert locs[0].locations == [SimStackArg(0, 4), SimStackArg(4, 4)]
+        assert locs[1] == SimRegArg("r4", 4)
+
+    def test_sh4_lays_a_typeref_out_as_the_type_it_names(self):
+        # SimCC.next_arg unwraps a TypeRef before it does anything else, and an override that does
+        # not would see a typedef delegated back and refused again -- which is where an opaque class
+        # or a 64-bit scalar usually hides. The property is the one test_next_arg_lays_a_typeref_out
+        # checks for every convention it can enumerate, and this class is not one of those.
+        cc = SimCCSH4(SimCCSH4.ARCH())
+        named = [
+            ("opaque_t", lambda: SimCppClass(unique_name="class opaque_t", name="class opaque_t", members={}, size=32)),
+            ("int64_t", SimTypeLongLong),
+        ]
+        for name, make in named:
+            direct = [SimTypePointer(SimTypeChar()), make(), SimTypeInt()]
+            aliased = [SimTypePointer(SimTypeChar()), TypeRef(name, make()), SimTypeInt()]
+            self.assertEqual(self._arg_layout(cc, aliased), self._arg_layout(cc, direct), name)
+
+    def test_sh4_leaves_an_argument_narrower_than_a_byte_to_the_base_class(self):
+        # A four-bit argument has no whole byte to cover, so laying it out word by word would come
+        # back covering nothing at all -- SimComboArg([]), measured with the guard removed. It goes
+        # back to the base class, which gives it a register of its own -- a zero-sized location
+        # there, which this change leaves as it was -- and the argument after it is unaffected.
+        narrow, following = self._sh4_arg_locs([SimTypeNum(4, False), SimTypeInt()])
+        assert isinstance(narrow, SimRegArg) and narrow.reg_name == "r4"
+        assert isinstance(following, SimRegArg) and following.reg_name == "r5"
 
 
 if __name__ == "__main__":

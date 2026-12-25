@@ -6,11 +6,34 @@ __package__ = __package__ or "tests.gui.decompilation_workflows"  # pylint:disab
 import os
 import unittest
 
-import angr
-from angr.sim_type import SimTypeInt, TypeRef
-from tests.common import bin_location, print_decompilation_result
+from rich.console import Console
+from rich.syntax import Syntax
 
-test_location = os.path.join(bin_location, "tests")
+import angr
+from angr.misc.testing import is_testing
+from angr.sim_type import SimTypeInt, TypeRef
+
+# `tests/gui` has no `__init__.py`. Under pytest's default `prepend` import mode the directory that
+# goes on `sys.path` for a test module is its first ancestor without that marker, so this module
+# gets `tests/gui` and never the repository root: `from tests.common import ...` here is a
+# collection error unless an earlier test module happened to put the root on `sys.path` first, and
+# one collection error fails a whole shard. Derive what this module needs instead.
+# `tests/ailment/test_irsb.py` locates the binaries the same way.
+test_location = os.path.join(os.path.dirname(__file__), "..", "..", "..", "binaries", "tests")
+
+# Whether this is a batch run, in which case the decompiled code is not printed.
+WORKER = is_testing or bool(os.environ.get("WORKER", None))
+
+
+def print_decompilation_result(dec) -> None:
+    if WORKER:
+        return
+    print("Decompilation result:")
+    try:
+        console = Console()
+        console.print(Syntax(dec.codegen.text, "c", line_numbers=False))
+    except Exception:  # pylint:disable=broad-exception-caught
+        print(dec.codegen.text)
 
 
 class TestDecompilationWorkflows(unittest.TestCase):
@@ -62,6 +85,16 @@ class TestDecompilationWorkflows(unittest.TestCase):
         assert new_type_name in dec_2.codegen.text, "Decompilation results should reflect the renamed struct type."
 
     def test_decompiling_function_with_renamed_struct_fields(self):
+        def mapped_fields(codegen):
+            assert isinstance(codegen, angr.analyses.decompiler.CStructuredCodeGenerator)
+            assert codegen.map_pos_to_node is not None
+            return [
+                elem.obj
+                for elem in codegen.map_pos_to_node.values()
+                if isinstance(elem.obj, angr.analyses.decompiler.structured_codegen.c.CStructField)
+                and elem.obj.offset == 0x120
+            ]
+
         bin_path = os.path.join(test_location, "x86_64", "decompiler", "struct_access")
         proj = angr.Project(bin_path, auto_load_libs=False)
 
@@ -77,9 +110,13 @@ class TestDecompilationWorkflows(unittest.TestCase):
         t = types[f"st_{func.addr:x}_0"]
         assert isinstance(t, TypeRef)
         assert len(t.type.fields) == 2
+        selected = mapped_fields(dec.codegen)[0]
         new_field_name = "my_new_field_120"
         t.type.fields[new_field_name] = t.type.fields["field_120"]
         del t.type.fields["field_120"]
+        # The GUI notifies plugins of the old and new names before updating the selected occurrence.
+        assert selected.field == "field_120"
+        selected.field = new_field_name
 
         # decompile again, using decompilation cache
         dec_2 = proj.analyses.Decompiler(func, cfg=proj.kb.cfgs["CFGFast"])
@@ -87,6 +124,10 @@ class TestDecompilationWorkflows(unittest.TestCase):
         print_decompilation_result(dec_2)
 
         assert new_field_name in dec_2.codegen.text, "Decompilation results should reflect the renamed struct field."
+        # Retyping a rendered occurrence in the GUI uses the field name of its mapped node.
+        fields = mapped_fields(dec_2.codegen)
+        assert len(fields) >= 2
+        assert all(field.field == new_field_name and field.type is not None for field in fields)
 
     def test_decompiling_function_with_retyped_struct_field(self):
         bin_path = os.path.join(test_location, "x86_64", "decompiler", "struct_access")
