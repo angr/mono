@@ -3,9 +3,9 @@
   "components": {
     "angr": {
       "upstream": "https://github.com/angr/angr",
-      "commit": "81442ac0d5177fd5a386ff1052ae6d4399ff04ac",
-      "committed_at": "2026-12-23T18:05:39-07:00",
-      "subject": "CLI: Print a blank line before the disassemble summary. (#8214)",
+      "commit": "1a63e32717cd7a0a2755c043363d796f834e07c6",
+      "committed_at": "2026-12-25T02:26:43Z",
+      "subject": "Update version to 10.0.11.dev0 [ci skip]",
       "excluded": [],
       "sibling_sources_repointed_at_workspace": [
         "archinfo",
@@ -16,9 +16,9 @@
     },
     "angr-management": {
       "upstream": "https://github.com/angr/angr-management",
-      "commit": "35ec2ebb7636e14b78bcb959e65029c230db7bcb",
-      "committed_at": "2026-12-23T03:35:16-07:00",
-      "subject": "Performance: Improve the performance of QFunctionTable, CFB, and FeatureMap. (#1769)",
+      "commit": "3db0b85726bda3f7f11a34e178f7e0a58ce51a29",
+      "committed_at": "2026-12-25T02:26:46Z",
+      "subject": "Update version to 10.0.11.dev0 [ci skip]",
       "excluded": [
         "angrmanagement/resources/flirt_signatures",
         "angrmanagement/resources/library_docs"
@@ -52,9 +52,9 @@
     },
     "archinfo": {
       "upstream": "https://github.com/angr/archinfo",
-      "commit": "79726a7f1c3e6d4cf22da1f7a7358d751c82a160",
-      "committed_at": "2026-12-21T13:30:31-07:00",
-      "subject": "[pre-commit.ci] pre-commit autoupdate (#404)",
+      "commit": "52f28f215779b1ceb3c7ae86f0f749952f3c1ff1",
+      "committed_at": "2026-12-25T02:26:48Z",
+      "subject": "Update version to 10.0.11.dev0 [ci skip]",
       "excluded": [],
       "sibling_sources_repointed_at_workspace": []
     },
@@ -68,9 +68,9 @@
     },
     "cle": {
       "upstream": "https://github.com/angr/cle",
-      "commit": "d7e005a9d1bcebd13c73bb333073ac3b4f4ace12",
-      "committed_at": "2026-12-21T15:31:20-05:00",
-      "subject": "[pre-commit.ci] pre-commit autoupdate (#903)",
+      "commit": "e0d4cfa1d6577f50f537f65ee7628031f46dd84e",
+      "committed_at": "2026-12-25T02:26:52Z",
+      "subject": "Update version to 10.0.11.dev0 [ci skip]",
       "excluded": [],
       "sibling_sources_repointed_at_workspace": [
         "archinfo",
@@ -103,9 +103,9 @@
     },
     "pyvex": {
       "upstream": "https://github.com/angr/pyvex",
-      "commit": "026a8086d5f484c1f8b1da1c8d9cfebe376253a6",
-      "committed_at": "2026-12-22T23:39:53-07:00",
-      "subject": "MIPS: Count the delay slot as an instruction. (#636)",
+      "commit": "54adce69bddc795eb7b62c7060dd51bfbfc3bdb3",
+      "committed_at": "2026-12-25T02:26:55Z",
+      "subject": "Update version to 10.0.11.dev0 [ci skip]",
       "excluded": [
         ".gitmodules"
       ],
@@ -123,13 +123,13 @@
       "sibling_sources_repointed_at_workspace": []
     }
   },
-  "imported_at": "2026-12-24T22:35:12+00:00",
+  "imported_at": "2026-12-25T22:34:47+00:00",
   "fixtures": {
     "binaries": {
       "upstream": "https://github.com/angr/binaries",
-      "commit": "cb33b22badc0dd8c72dd60840be9887894e0f2f4",
-      "committed_at": "2026-12-23T02:55:24-07:00",
-      "subject": "Add x86-64 jump tables indexed by tzcnt with and without a bounds check (#294)",
+      "commit": "cf3a48d4250d52894d4487a53c63b573e6504915",
+      "committed_at": "2026-12-25T02:26:50Z",
+      "subject": "Update version to 10.0.11.dev0 [ci skip]",
       "excluded": [],
       "sibling_sources_repointed_at_workspace": []
     }
