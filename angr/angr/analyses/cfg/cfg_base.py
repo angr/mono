@@ -191,6 +191,7 @@ class CFGBase(Analysis):
             raise ValueError(f"Unsupported context sensitivity level {context_sensitivity_level}")
 
         self._binary = binary if binary is not None else self.project.loader.main_object
+        self._symbol_binaries = [self._binary]
         if self._binary.is_outer:
             # this is an "outer" object (e.g., an archive); we switch to the inner object automatically
             if not self._binary.child_objects:
@@ -202,7 +203,10 @@ class CFGBase(Analysis):
                     self._binary,
                     self._binary.child_objects[0],
                 )
-            self._binary = self._binary.child_objects[0]
+            outer_binary = self._binary
+            self._binary = outer_binary.child_objects[0]
+            # a universal binary's slices for another architecture cannot seed this CFG
+            self._symbol_binaries = [obj for obj in outer_binary.child_objects if obj.arch == self._binary.arch]
         self._force_segment = force_segment
         self._base_state = base_state
         self._detect_tail_calls = detect_tail_calls
@@ -825,9 +829,11 @@ class CFGBase(Analysis):
                         max_mapped_addr = segment.min_addr + min(segment.memsize, segment.filesize)
                         tpl = (segment.min_addr, max_mapped_addr)
                         segments.append(tpl)
-                if (not b.sections and segments) or force_segment:
-                    # Use segments directly when force_segment is True or when the ELF has no section headers
-                    # at all.
+                # Regions.max_addr is None exactly when no region in the container is mapped into memory.
+                sections_mapped = b.sections.max_addr is not None
+                if (not sections_mapped and segments) or force_segment:
+                    # Use segments directly when force_segment is True or when the ELF's sections map nothing,
+                    # which includes an ELF with no section headers at all.
                     memory_regions += segments
                 elif sections and segments:
                     # are there executable segments with no sections inside?
@@ -1065,7 +1071,7 @@ class CFGBase(Analysis):
         :rtype:  set
         """
 
-        return {sym.rebased_addr for sym in self._binary.symbols if sym.is_function}
+        return {sym.rebased_addr for obj in self._symbol_binaries for sym in obj.symbols if sym.is_function}
 
     def _load_func_addrs_from_eh_frame(self):
         """

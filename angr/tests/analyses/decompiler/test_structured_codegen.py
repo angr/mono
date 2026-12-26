@@ -10,32 +10,42 @@ import re
 import time
 import unittest
 from types import SimpleNamespace
+from unittest import mock
 
 import archinfo
 
 import angr
 from angr.ailment import Expr, Stmt
 from angr.analyses.decompiler.optimization_passes import LoopConditionMSERewriter
+from angr.analyses.decompiler.structured_codegen import c
 from angr.analyses.decompiler.structured_codegen.c import (
     CITE,
     CAssignment,
     CBinaryOp,
     CConstant,
     CExpression,
+    CFunctionCall,
     CGoto,
+    CIndexedVariable,
     CReturn,
+    CStatements,
     CStructField,
     CStructuredCodeGenerator,
+    CStructuredCodeWalker,
+    CSwitchCase,
     CTypeCast,
     CUnaryOp,
     CVariable,
     CVariableField,
+    MakeTypecastsImplicit,
+    _define_structs_before_their_holders,
     c_return_type,
     int_operand_signedness,
     qualifies_for_simple_cast,
     type_layout_key,
     type_to_c_repr_chunks,
 )
+from angr.analyses.decompiler.variable_map import VariableMap
 from angr.calling_conventions import SimComboArg
 from angr.knowledge_plugins.functions.function import PrototypeSource
 from angr.sim_type import (
@@ -56,7 +66,7 @@ from angr.sim_type import (
     TypeRef,
     parse_cpp_file,
 )
-from angr.sim_variable import SimRegisterVariable
+from angr.sim_variable import SimRegisterVariable, SimStackVariable
 from tests.common import WORKER, bin_location, load_project_with_scoped_cfg, print_decompilation_result
 
 test_location = os.path.join(bin_location, "tests")
@@ -83,7 +93,9 @@ class TestConvertRendering(unittest.TestCase):
     def setUpClass(cls):
         proj = angr.Project(os.path.join(test_location, "x86_64", "fauxware"), auto_load_libs=False)
         cfg = proj.analyses.CFGFast(normalize=True)
-        cls.codegen = proj.analyses.Decompiler(cfg.functions["main"], cfg=cfg).codegen
+        codegen = proj.analyses.Decompiler(cfg.functions["main"], cfg=cfg).codegen
+        assert isinstance(codegen, CStructuredCodeGenerator)
+        cls.codegen = codegen
 
     def _render(self, from_bits: int, to_bits: int, value: int = 0x1234) -> str:
         conv = Expr.Convert(0, from_bits, to_bits, False, Expr.Const(0, value, from_bits))
@@ -96,9 +108,230 @@ class TestConvertRendering(unittest.TestCase):
         assert self._render(32, 3) == "4660 & 7"
         assert self._render(32, 1) == "4660 & 1"
 
+    def test_widening_before_multiplication_by_a_literal(self):
+        # The product of an unsigned int and the literal 2 can need 33 bits. Giving the constant a 64-bit
+        # type in the expression tree does not make the printed literal a 64-bit operand.
+        assert isinstance(self.codegen, CStructuredCodeGenerator)
+        arch = self.codegen.project.arch
+        narrow = SimTypeInt(signed=False).with_arch(arch)
+        wide = SimTypeLongLong(signed=False).with_arch(arch)
+        value = _RenderedExpression("value", narrow, codegen=self.codegen)
+        extended = CTypeCast(narrow, wide, value, codegen=self.codegen)
+        two = CConstant(2, wide, codegen=self.codegen)
+
+        def product(left, right):
+            expr = CBinaryOp("Mul", left, right, codegen=self.codegen)
+            return MakeTypecastsImplicit().handle(expr).c_repr()
+
+        assert product(extended, two) == "(unsigned long long)value * 2"
+        assert product(two, extended) == "2 * (unsigned long long)value"
+        assert product(value, CConstant(2, narrow, codegen=self.codegen)) == "value * 2"
+        assert product(extended, _RenderedExpression("scale", wide, codegen=self.codegen)) == "value * scale"
+
+        # For a signed byte even the promoted int can hold the product.
+        byte = SimTypeChar(signed=True).with_arch(arch)
+        small = _RenderedExpression("small", byte, codegen=self.codegen)
+        signed_wide = SimTypeLongLong(signed=True).with_arch(arch)
+        assert product(CTypeCast(byte, signed_wide, small, codegen=self.codegen), two) == "small * 2"
+
     def test_truncation_to_representable_width_is_a_cast(self):
         assert self._render(32, 8) == "(char)4660"
         assert self._render(32, 16) == "(unsigned short)4660"
+
+    def test_signed_and_unsigned_short_loads(self):
+        # rust_eh_personality reads three offsets using either zero or sign extension.
+        path = os.path.join(test_location, "x86_64", "rust", "fmt_arguments", "fmtdemo-1.98.1")
+        proj, cfg = load_project_with_scoped_cfg(
+            path, 0x420390, expand_call_tree=False, project_kwargs={"auto_load_libs": False}
+        )
+        dec = proj.analyses.Decompiler(cfg.functions[0x420390], cfg=cfg.model)
+        assert dec.codegen is not None and dec.codegen.text is not None
+        print_decompilation_result(dec)
+        text = dec.codegen.text
+        assert re.search(r"case 2:(?:\s+\w+ = \(unsigned short\)\*\(short \*\)[^;]+;){3}", text)
+        assert re.search(r"case 10:(?:\s+\w+ = \*\(short \*\)[^;]+;){3}", text)
+
+    def test_negative_index_offset_requires_integer_promotion(self):
+        gen = self.codegen
+        elem = SimTypeInt().with_arch(gen.project.arch)
+        ptr = CVariable(SimRegisterVariable(0, 8, name="p"), variable_type=SimTypePointer(elem), codegen=gen)
+
+        def read(ty, offset, base: CExpression = ptr):
+            index = CVariable(SimRegisterVariable(8, ty.size // 8, name="i"), variable_type=ty, codegen=gen)
+            scaled = CBinaryOp("Mul", index, CConstant(4, elem, codegen=gen), codegen=gen)
+            addr = CBinaryOp("Add", base, scaled, codegen=gen)
+            addr = CBinaryOp("Sub", addr, CConstant(offset, elem, codegen=gen), codegen=gen)
+            return gen._access(addr, elem, False).c_repr()
+
+        byte = SimTypeChar(signed=False).with_arch(gen.project.arch)
+        assert read(byte, 4) == "p[i - 1]"
+        assert "p[" not in read(byte, 1)
+        assert "p[" not in read(byte, 1 << 33)
+        unsigned = SimTypeInt(signed=False).with_arch(gen.project.arch)
+        assert "p[" not in read(unsigned, 4)
+
+        # With i = j = 0, &p[j] - 1 is p - 1, but j + (i - 1) wraps to UINT_MAX.
+        j = CVariable(SimRegisterVariable(16, 4, name="j"), variable_type=unsigned, codegen=gen)
+        base = CUnaryOp("Reference", CIndexedVariable(ptr, j, codegen=gen), codegen=gen)
+        assert "&p[j]" in read(byte, 4, base)
+
+    def test_zero_extended_byte_in_comparison(self):
+        load = Expr.Load(0, Expr.Const(1, 0x601080, 64), 1, "Iend_LE")
+        extended = Expr.Convert(2, 8, 32, False, load)
+        cmp = Expr.BinaryOp(3, Expr.BinaryOpKind.CmpEQ, [extended, Expr.Const(4, 200, 32)], False)
+        expr = MakeTypecastsImplicit().handle(self.codegen._handle(cmp))
+        assert "(uint8_t)" in expr.c_repr()
+
+    def test_widened_comparison_has_no_byte_cast(self):
+        a = Expr.Const(0, 1, 32)
+        b = Expr.Const(1, 2, 32)
+        cmp = Expr.BinaryOp(2, Expr.BinaryOpKind.CmpLT, [a, b], False)
+        expr = self.codegen._handle(Expr.Convert(3, 1, 32, False, cmp))
+        assert "uint8_t" not in MakeTypecastsImplicit().handle(expr).c_repr()
+
+    def test_extensions_of_an_unsigned_char(self):
+        # An unsigned char prints as char, which angr and x86-64 compilers read as signed. A zero extension needs
+        # (uint8_t); a sign extension, such as movsx rdx, bl before add rdx, -6, must not get one.
+        gen = self.codegen
+        uchar = SimTypeChar(signed=False).with_arch(gen.project.arch)
+        schar = SimTypeChar(signed=True).with_arch(gen.project.arch)
+        wide = SimTypeLongLong().with_arch(gen.project.arch)
+        c = CVariable(SimRegisterVariable(0, 1, name="c"), variable_type=uchar, codegen=gen)
+        y = CVariable(SimRegisterVariable(8, 8, name="y"), variable_type=wide, codegen=gen)
+        for signed in (True, False):
+            with self.subTest(signed=signed):
+                byte = CTypeCast(uchar, schar, c, codegen=gen) if signed else c
+                extended = CTypeCast(schar if signed else uchar, wide, byte, codegen=gen)
+                diff = CBinaryOp("Sub", extended, CConstant(6, wide, codegen=gen), codegen=gen)
+                text = MakeTypecastsImplicit().handle(CAssignment(y, diff, codegen=gen)).rhs.c_repr()
+                assert ("uint8_t" in text) is not signed, text
+
+    def test_wider_read_of_an_unsigned_char_variable(self):
+        # A 64-bit vvar can map to a variable of one byte, and ldr x3, [sp, #0x1c0] then reads the whole slot. The
+        # printer forces a cast to the vvar's width. That cast widens no byte, so it must not become (uint8_t).
+        gen = self.codegen
+        uchar = SimTypeChar(signed=False).with_arch(gen.project.arch)
+        wide = SimTypeLongLong(signed=False).with_arch(gen.project.arch)
+        slot = Expr.VirtualVariable(0, 0x7FFF, 64, Expr.VirtualVariableCategory.STACK, oident=-0x40)
+        variables = VariableMap()
+        variables.set_variable(slot, SimStackVariable(-0x40, 1, name="v"))
+        with (
+            mock.patch.object(gen, "_variable_map", variables),
+            mock.patch.object(gen, "_get_variable_type", return_value=uchar),
+            mock.patch.object(gen, "_variables_in_use", {}),
+        ):
+            read = gen._handle(slot)
+        assert isinstance(read, CTypeCast) and read.dst_type.size == 64
+        y = CVariable(SimRegisterVariable(8, 8, name="y"), variable_type=wide, codegen=gen)
+        text = MakeTypecastsImplicit().handle(CAssignment(y, read, codegen=gen)).c_repr()
+        assert "uint8_t" not in text, text
+
+    def test_unsigned_char_below_0x80(self):
+        # c & 7 is between 0 and 7, which a byte holds the same signed or unsigned, so its extension needs no
+        # (uint8_t). The value of c & 0x80 does need it.
+        gen = self.codegen
+        uchar = SimTypeChar(signed=False).with_arch(gen.project.arch)
+        wide = SimTypeLongLong().with_arch(gen.project.arch)
+        c = CVariable(SimRegisterVariable(0, 1, name="c"), variable_type=uchar, codegen=gen)
+        y = CVariable(SimRegisterVariable(8, 8, name="y"), variable_type=wide, codegen=gen)
+        for mask, cast in ((7, False), (0x80, True)):
+            with self.subTest(mask=mask):
+                masked = CBinaryOp("And", c, CConstant(mask, uchar, codegen=gen), codegen=gen)
+                extended = CTypeCast(uchar, wide, masked, codegen=gen)
+                text = MakeTypecastsImplicit().handle(CAssignment(y, extended, codegen=gen)).rhs.c_repr()
+                assert ("uint8_t" in text) is cast, text
+
+    def test_switch_on_an_unsigned_char(self):
+        # When every label is below 0x80, a byte reaches the same case whichever way C extends it, and every other
+        # byte goes to the default, so the switch needs no (uint8_t). A label of 0x80 or more does need it.
+        gen = self.codegen
+        uchar = SimTypeChar(signed=False).with_arch(gen.project.arch)
+        c = CVariable(SimRegisterVariable(0, 1, name="c"), variable_type=uchar, codegen=gen)
+        for labels, expected in (((10, (35, 0x7F)), "c"), ((10, 0x80), "(uint8_t)c")):
+            with self.subTest(labels=labels):
+                extended = CTypeCast(uchar, SimTypeInt().with_arch(gen.project.arch), c, codegen=gen)
+                cases = [(label, CStatements([], codegen=gen)) for label in labels]
+                switch = CSwitchCase(extended, cases, None, codegen=gen)
+                assert MakeTypecastsImplicit().handle(switch).switch.c_repr() == expected
+
+    def test_unsigned_char_in_a_signed_compare(self):
+        # BZ2_decompress zero-extends a byte and then compares it signed (movzx; cmp; jge). A signed compare visits
+        # its operands again after the (uint8_t) is inserted, and the (uint8_t) must stay.
+        gen = self.codegen
+        uchar = SimTypeChar(signed=False).with_arch(gen.project.arch)
+        sint = SimTypeInt(signed=True).with_arch(gen.project.arch)
+        uint = SimTypeInt(signed=False).with_arch(gen.project.arch)
+        for signed in (True, None):
+            with self.subTest(signed=signed):
+                c = CVariable(SimRegisterVariable(0, 1, name="c"), variable_type=uchar, codegen=gen)
+                v = CVariable(SimRegisterVariable(8, 4, name="v"), variable_type=sint, codegen=gen)
+                operand = CTypeCast(uint, sint, CTypeCast(uchar, uint, c, codegen=gen), codegen=gen)
+                cmp = CBinaryOp("CmpLT", v, operand, signed=signed, codegen=gen)
+                assert MakeTypecastsImplicit().handle(cmp).c_repr() == "v < (uint8_t)c"
+
+    def test_widening_logical_and_bitwise_negation(self):
+        # !x is always zero or one, but (int)~x can be negative even when x is unsigned.
+        x = CVariable(SimRegisterVariable(0, 4, name="x"), variable_type=SimTypeInt(signed=False), codegen=self.codegen)
+        y = CVariable(SimRegisterVariable(8, 8, name="y"), variable_type=SimTypeLongLong(), codegen=self.codegen)
+        for op, expected in (("Not", "!x"), ("BitwiseNeg", "(int)~x")):
+            with self.subTest(op=op):
+                unary = CUnaryOp(op, x, codegen=self.codegen)
+                signed = CTypeCast(None, SimTypeInt(), unary, codegen=self.codegen)
+                assignment = CAssignment(y, signed, codegen=self.codegen)
+                assert MakeTypecastsImplicit().handle(assignment).rhs.c_repr() == expected
+
+    def test_assignment_without_a_destination_type_keeps_truncation(self):
+        x = CVariable(SimRegisterVariable(0, 8, name="x"), variable_type=SimTypeLongLong(), codegen=self.codegen)
+        y = CVariable(SimRegisterVariable(8, 8, name="y"), codegen=self.codegen)
+        narrow = CTypeCast(None, SimTypeInt(), x, codegen=self.codegen)
+        wide = CTypeCast(None, SimTypeLongLong(), narrow, codegen=self.codegen)
+        assignment = CAssignment(y, wide, codegen=self.codegen)
+        assert MakeTypecastsImplicit().handle(assignment).rhs.c_repr() == "(int)x"
+
+    def test_wide_stack_slot_with_byte_alias(self):
+        # A byte alias and a whole-word access can share a stack offset. A signed int is not a byte alias.
+        for size, ty, expected in ((1, SimTypeChar(), "unsigned long long"), (4, SimTypeInt(), "int")):
+            alias = SimStackVariable(-8, size, name="slot")
+            word = SimStackVariable(-8, 8, name="word")
+            entries = []
+            for var, t in ((alias, ty), (word, SimTypeLongLong(signed=False))):
+                bound = t.with_arch(self.codegen.project.arch)
+                entries.append((CVariable(var, variable_type=bound, codegen=self.codegen), bound))
+            func = self.codegen.cfunc
+            assert func is not None
+            old_vars = func.unified_local_vars
+            try:
+                func.unified_local_vars = {alias: entries}
+                text = "".join(chunk for chunk, _ in func.variable_list_repr_chunks())
+                assert text.strip().startswith(f"{expected} slot;")
+            finally:
+                func.unified_local_vars = old_vars
+
+    def test_sign_extension_before_increment(self):
+        # The addition is 64-bit even when the literal 1 would fit in an int.
+        ty = SimTypeInt(signed=False).with_arch(self.codegen.project.arch)
+        var = CVariable(SimRegisterVariable(0, 4, name="x"), variable_type=ty, codegen=self.codegen)
+        signed = CTypeCast(None, SimTypeInt(), var, codegen=self.codegen)
+        wide = CTypeCast(None, SimTypeLongLong(), signed, codegen=self.codegen)
+        one = CConstant(1, wide.type, codegen=self.codegen)
+        add = CBinaryOp("Add", wide, one, codegen=self.codegen)
+        assert MakeTypecastsImplicit().handle(add).c_repr() == "(long long)(int)x + 1"
+
+    def test_extend_both_concatenated_lanes(self):
+        lhs = Expr.Const(0, 3, 32)
+        rhs = Expr.Const(1, 2, 32)
+        pair = Expr.BinaryOp(2, Expr.BinaryOpKind.Concat, [lhs, rhs], False, bits=64)
+        assert self.codegen._handle(pair).type.size == 64
+        extended = Expr.Convert(3, 64, 128, False, pair)
+        expr = MakeTypecastsImplicit().handle(self.codegen._handle(extended))
+        assert "(unsigned int)" not in expr.c_repr()
+
+    def test_narrow_product_of_remainder(self):
+        ty = SimTypeInt().with_arch(self.codegen.project.arch)
+        a, b, c = (_RenderedExpression(name, ty, codegen=self.codegen) for name in ("a", "b", "c"))
+        remainder = CBinaryOp("Mod", b, c, codegen=self.codegen)
+        product = CBinaryOp("Mul", a, remainder, codegen=self.codegen)
+        assert product.c_repr() == "a * (b % c)"
 
     def test_widening_is_always_a_cast(self):
         # Rounding up only loses information when truncating, so widening keeps casting even to a
@@ -106,6 +339,67 @@ class TestConvertRendering(unittest.TestCase):
         assert self._render(1, 5, value=1) == "(char)1"
         assert self._render(8, 12, value=3) == "(unsigned short)3"
         assert self._render(32, 64, value=3) == "(unsigned long long)3"
+
+
+class TestFPOperandRendering(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        path = os.path.join(test_location, "decompiler_fp", "fp_basic_amd64_default_O0")
+        proj = angr.Project(path, auto_load_libs=False)
+        cfg = proj.analyses.CFGFast(normalize=True, data_references=True)
+        proj.analyses.CompleteCallingConventions(cfg=cfg.model, recover_variables=True)
+        codegen = proj.analyses.Decompiler(cfg.functions["square_f32"], cfg=cfg.model).codegen
+        assert isinstance(codegen, CStructuredCodeGenerator)
+        cls.codegen = codegen
+
+    def test_negate_low_lane(self):
+        lane = Expr.Convert(1, 64, 32, False, Expr.Const(0, 0x3FC00000, 64))
+        neg = self.codegen._handle(Expr.UnaryOp(2, Expr.UnaryOpKind.NegF, lane))
+        assert neg.c_repr().startswith("-__int_as_float((unsigned int)")
+        assert isinstance(neg.type, SimTypeFloat)
+        integer_neg = self.codegen._handle(Expr.UnaryOp(3, Expr.UnaryOpKind.Neg, lane))
+        assert isinstance(integer_neg.type, SimTypeInt)
+
+    def test_convert_float_bits_to_int(self):
+        lane = Expr.Convert(1, 64, 32, False, Expr.Const(0, 0x3FC00000, 64))
+        conv = Expr.Convert(2, 32, 32, True, lane, Expr.Convert.TYPE_FP, Expr.Convert.TYPE_INT)
+        result = self.codegen._handle(conv)
+        assert isinstance(result.type, SimTypeInt)
+        assert result.c_repr().startswith("(int)__int_as_float(")
+
+    def test_vector_and_half_precision_keep_their_width(self):
+        lane = Expr.Convert(1, 128, 64, False, Expr.Const(0, 0, 128))
+        add = Expr.BinaryOp(2, Expr.BinaryOpKind.AddFV, [lane, lane], vector_count=2, vector_size=32)
+        result = self.codegen._handle(add)
+        assert isinstance(result, CBinaryOp) and isinstance(result.lhs, CTypeCast)
+        sqrt = self.codegen._handle(Expr.UnaryOp(3, Expr.UnaryOpKind.SqrtV, lane))
+        assert isinstance(sqrt, CUnaryOp) and isinstance(sqrt.operand, CTypeCast)
+        half = Expr.Convert(3, 32, 16, False, Expr.Const(0, 0, 32))
+        widen = Expr.Convert(4, 16, 32, False, half, Expr.Convert.TYPE_FP, Expr.Convert.TYPE_FP)
+        result = self.codegen._handle(widen)
+        assert isinstance(result, CTypeCast) and result.src_type.size == 16
+
+    def test_dereference_reads_float_bits(self):
+        cg = self.codegen
+        int_ptr = SimTypePointer(SimTypeInt()).with_arch(cg.project.arch)
+        addr = _RenderedExpression("p", int_ptr, codegen=cg)
+        load = Expr.Load(1, Expr.Const(0, 0, 64), 4, archinfo.Endness.LE)
+        for ptr in (addr, CTypeCast(None, int_ptr, addr, codegen=cg)):
+            deref = CUnaryOp("Dereference", ptr, codegen=cg)
+            assert cg._fp_operand_view(deref, load).c_repr() == "*(float *)p"
+
+    def test_float_argument_in_a_wider_integer_register(self):
+        cg = self.codegen
+        assert cg.cfunc is not None
+        arg = cg.cfunc.arg_list[0]
+        assert isinstance(arg.variable, SimRegisterVariable)
+        reg = CVariable(arg.variable, arg.unified_variable, SimTypeLongLong(signed=False), codegen=cg)
+        cast = CTypeCast(None, SimTypeInt(signed=False), reg, codegen=cg)
+        lane = Expr.Convert(1, 64, 32, False, Expr.Register(0, arg.variable.reg, 64))
+        operand = cg._fp_operand_view(cast, lane)
+        assert operand.c_repr() == arg.name
+        assert isinstance(operand.type, SimTypeFloat)
+        assert isinstance(reg.type, SimTypeLongLong)
 
 
 class TestGotoRendering(unittest.TestCase):
@@ -403,6 +697,87 @@ class TestDivisionRendering(unittest.TestCase):
         assert not result.structuring_failures
 
 
+class TestWideningOperand(unittest.TestCase):
+    """A sign extension on an operand of +, - or *, or on the left operand of <<, sets the width C computes it in."""
+
+    @classmethod
+    def setUpClass(cls):
+        project = angr.Project(os.path.join(test_location, "x86_64", "decompiler", "ffs"), auto_load_libs=False)
+        cfg = project.analyses.CFGFast(normalize=True, data_references=True)
+        project.analyses.CompleteCallingConventions(cfg=cfg.model, recover_variables=True)
+        result = project.analyses[angr.analyses.Decompiler].prep(fail_fast=True)(
+            cfg.kb.functions["sub_404060"], cfg=cfg.model
+        )
+        codegen = result.codegen
+        assert isinstance(codegen, CStructuredCodeGenerator)
+        assert codegen.text is not None and codegen.cfunc is not None
+        cls.codegen = codegen
+        cls.text = codegen.text
+        variables: dict[str, CVariable] = {}
+
+        class _Variables(CStructuredCodeWalker):
+            def handle_CVariable(self, obj):
+                variables.setdefault(obj.c_repr(), obj)
+                return obj
+
+        _Variables().handle(codegen.cfunc)
+        cls.i, cls.n1 = variables["i"], variables["n1"]  # an int and an unsigned long long
+        arch = project.arch
+        cls.ll = SimTypeLongLong(signed=True).with_arch(arch)
+        cls.ull = SimTypeLongLong(signed=False).with_arch(arch)
+        cls.int = SimTypeInt(signed=True).with_arch(arch)
+        cls.char = SimTypeChar(signed=True).with_arch(arch)
+
+    def _cast(self, ty, expr):
+        return CTypeCast(None, ty, expr, codegen=self.codegen)
+
+    def _op(self, op, lhs, rhs):
+        return CBinaryOp(op, lhs, rhs, codegen=self.codegen)
+
+    def _const(self, value):
+        return CConstant(value, self.ull, codegen=self.codegen)
+
+    def _assign(self, lhs, rhs) -> str:
+        statements = CStatements([CAssignment(lhs, rhs, codegen=self.codegen)], codegen=self.codegen)
+        return MakeTypecastsImplicit().handle(statements).statements[0].c_repr().strip()
+
+    def test_sign_extended_int_is_scaled_in_64_bits(self):
+        # the __memmove_chk size: movsxd rdx, ebx; shl rdx, 4, with ebx the int i
+        assert "int i;" in self.text
+        assert "(long long)i * 16" in self.text
+
+    def test_operand_of_a_narrower_operation(self):
+        # (char)i * 3 cannot leave an int, so C computes it in int, and adding i needs i's own sign extension
+        mul = self._op("Mul", self._cast(self.ll, self._cast(self.char, self.i)), self._const(3))
+        expr = self._op("Add", mul, self._cast(self.ll, self.i))
+        assert self._assign(self.n1, expr) == "n1 = (char)i * 3 + (long long)i;"
+
+    def test_and_with_a_signed_operand_is_not_bounded(self):
+        masked = self._op("And", self._cast(self.int, self._cast(self.char, self.i)), self.i)
+        expr = self._op("Mul", self._cast(self.ll, masked), self._const(0x100))
+        assert self._assign(self.n1, expr) == "n1 = (long long)((char)i & i) * 0x100;"
+
+    def test_shift_takes_the_type_of_its_left_operand(self):
+        shifted = self._op("Shl", self._cast(self.ll, self.i), self.n1)
+        assert self._assign(self.n1, shifted) == "n1 = (long long)i << n1;"
+        # C ignores the amount's type, so the amount gets no cast back
+        amount = self._cast(self.ull, self._cast(self.char, self.i))
+        shifted = self._op("Shl", self._cast(self.ll, self.i), amount)
+        assert self._assign(self.n1, shifted) == "n1 = (long long)i << (char)i;"
+
+    def test_negation_takes_the_type_of_its_operand(self):
+        negated = CUnaryOp("Neg", self._cast(self.ll, self.i), codegen=self.codegen)
+        assert self._assign(self.n1, self._op("Sub", negated, self._cast(self.ll, self.i))) == "n1 = -i - (long long)i;"
+
+    def test_result_that_cannot_overflow_or_is_truncated_keeps_its_narrower_form(self):
+        byte = self._op("Mul", self._cast(self.ll, self._cast(self.char, self.i)), self._const(0x100))
+        assert self._assign(self.n1, byte) == "n1 = (char)i * 0x100;"
+        masked = self._op("And", self._op("Mul", self._cast(self.ll, self.i), self._const(16)), self._const(0xFFFFFFFF))
+        assert self._assign(self.n1, masked) == "n1 = i * 16 & 0xffffffff;"
+        narrowed = self._cast(self.int, self._op("Mul", self._cast(self.ll, self.i), self._const(3)))
+        assert "long long" not in self._assign(self.i, narrowed)
+
+
 class TestStoreWidth(unittest.TestCase):
     """A store's emitted C must write as many bytes as the AIL store writes."""
 
@@ -434,6 +809,63 @@ class TestStoreWidth(unittest.TestCase):
 
     def test_value_typed_correctly_is_left_alone(self):
         assert self._dst_bits(4, SimTypeLongLong(signed=False), 64, 8) == 64
+
+
+class TestIndexExtension(unittest.TestCase):
+    """An array index narrower than a pointer has to read with the signedness the machine extends it with."""
+
+    @staticmethod
+    def _indexes(bin_path: str, func_addr: int, window: int) -> list[CExpression]:
+        proj, cfg = load_project_with_scoped_cfg(bin_path, func_addr, window=window)
+        dec = proj.analyses[angr.analyses.Decompiler].prep(fail_fast=True)(cfg.functions[func_addr], cfg=cfg.model)
+        assert isinstance(dec.codegen, CStructuredCodeGenerator) and dec.codegen.cfunc is not None
+        print_decompilation_result(dec)
+        found = []
+
+        class Indexes(CStructuredCodeWalker):
+            def handle_CIndexedVariable(self, obj):
+                found.append(obj.index)
+                return super().handle_CIndexedVariable(obj)
+
+        Indexes().handle(dec.codegen.cfunc)
+        return found
+
+    def test_sign_extended_int_index(self):
+        # local_strcat indexes both strings with int counters, which the machine sign-extends (movsxd)
+        indexes = self._indexes(os.path.join(test_location, "x86_64", "decompiler", "adams"), 0x4015C0, 0x200)
+        assert indexes
+        for index in indexes:
+            ty = index.type
+            assert isinstance(ty, SimTypeInt) and (ty.size, ty.signed) == (32, True), index.c_repr()
+
+    def test_zero_extended_halfword_index(self):
+        # sub_42a2cc loads every halfword with ldrh, which zero-extends, so a 16-bit index has to read as unsigned
+        indexes = self._indexes(os.path.join(test_location, "aarch64", "libc.so.6"), 0x42A2CC, 0x800)
+        halfwords = [index for index in indexes if isinstance(index.type, SimTypeInt) and index.type.size == 16]
+        assert halfwords
+        for index in halfwords:
+            ty = index.type
+            assert isinstance(ty, SimTypeInt) and not ty.signed, index.c_repr()
+
+    def test_sign_extended_operand_of_index_arithmetic(self):
+        # gen_codes reads and writes next_code[len] with an int len, which the machine sign-extends (cdqe, movsxd)
+        # before scaling it by 2, so every variable in the arithmetic of an index has to read as signed
+        indexes = self._indexes(
+            os.path.join(test_location, "x86_64", "decompiler", "decbench_gzip_O0"), 0x40B76A, 0x200
+        )
+
+        def operands(expr: CExpression) -> list[CExpression]:
+            if isinstance(expr, CBinaryOp) and expr.op in {"Add", "Sub", "Mul"}:
+                return operands(expr.lhs) + operands(expr.rhs)
+            return [] if isinstance(expr, CConstant) else [expr]
+
+        products = [index for index in indexes if isinstance(index, CBinaryOp) and index.op == "Mul"]
+        assert any(operands(index) for index in products)
+        for index in indexes:
+            if isinstance(index, CBinaryOp):
+                for op in operands(index):
+                    ty = op.type
+                    assert isinstance(ty, SimTypeInt) and ty.signed, index.c_repr()
 
 
 class TestClassDefinitionRendering(unittest.TestCase):
@@ -649,8 +1081,140 @@ class TestMultiRegisterReturnEndToEnd(unittest.TestCase):
         assert "return CONCAT(a2 + 1, 0xfffd);" in text, text
 
 
+class TestPostfixExpressionRendering(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        proj = angr.Project(os.path.join(test_location, "x86_64", "fauxware"), auto_load_libs=False)
+        cfg = proj.analyses.CFGFast(normalize=True)
+        codegen = proj.analyses.Decompiler(cfg.functions["main"], cfg=cfg).codegen
+        assert isinstance(codegen, CStructuredCodeGenerator)
+        cls.codegen = codegen
+        struct_type = SimStruct({"field_0": SimTypeInt()}, name="struct_0").with_arch(proj.arch)
+        assert isinstance(struct_type, SimStruct)
+        cls.struct_type = struct_type
+        cls.field = CStructField(cls.struct_type, 0, "field_0", codegen=cls.codegen)
+
+    def _variable(self, name: str, ty):
+        return CVariable(
+            SimRegisterVariable(0, 8, name=name),
+            variable_type=ty,
+            codegen=self.codegen,
+        )
+
+    def test_member_access_parenthesizes_unary_base(self):
+        struct_ptr = SimTypePointer(self.struct_type).with_arch(self.codegen.project.arch)
+        struct_ptr_ptr = SimTypePointer(struct_ptr).with_arch(self.codegen.project.arch)
+        ptr = self._variable("ptr", struct_ptr)
+        ptr_ptr = self._variable("ptr_ptr", struct_ptr_ptr)
+
+        dereferenced_ptr_ptr = CUnaryOp("Dereference", ptr_ptr, codegen=self.codegen)
+        assert CVariableField(dereferenced_ptr_ptr, self.field, True, codegen=self.codegen).c_repr() == (
+            "(*ptr_ptr)->field_0"
+        )
+
+        dereferenced_ptr = CUnaryOp("Dereference", ptr, codegen=self.codegen)
+        assert CVariableField(dereferenced_ptr, self.field, False, codegen=self.codegen).c_repr() == "(*ptr).field_0"
+
+        value = self._variable("value", self.struct_type)
+        referenced_value = CUnaryOp("Reference", value, codegen=self.codegen)
+        assert CVariableField(referenced_value, self.field, True, codegen=self.codegen).c_repr() == (
+            "(&value)->field_0"
+        )
+
+    def test_member_access_parenthesizes_cast_and_binary_bases(self):
+        struct_ptr = SimTypePointer(self.struct_type).with_arch(self.codegen.project.arch)
+        ptr = self._variable("ptr", struct_ptr)
+
+        cast_ptr = CTypeCast(struct_ptr, struct_ptr, ptr, codegen=self.codegen)
+        assert CVariableField(cast_ptr, self.field, True, codegen=self.codegen).c_repr() == (
+            "((struct struct_0 *)ptr)->field_0"
+        )
+
+        next_ptr = CBinaryOp("Add", ptr, CConstant(1, SimTypeInt(), codegen=self.codegen), codegen=self.codegen)
+        assert CVariableField(next_ptr, self.field, True, codegen=self.codegen).c_repr() == "(ptr + 1)->field_0"
+
+    def test_member_and_index_access_keep_postfix_bases_folded(self):
+        struct_ptr = SimTypePointer(self.struct_type).with_arch(self.codegen.project.arch)
+        struct_ptr_ptr = SimTypePointer(struct_ptr).with_arch(self.codegen.project.arch)
+        ptr_ptr = self._variable("ptr_ptr", struct_ptr_ptr)
+        zero = CConstant(0, SimTypeInt(), codegen=self.codegen)
+
+        indexed_ptr = CIndexedVariable(ptr_ptr, zero, codegen=self.codegen)
+        assert CVariableField(indexed_ptr, self.field, True, codegen=self.codegen).c_repr() == "ptr_ptr[0]->field_0"
+
+        dereferenced_ptr_ptr = CUnaryOp("Dereference", ptr_ptr, codegen=self.codegen)
+        indexed_struct = CIndexedVariable(dereferenced_ptr_ptr, zero, codegen=self.codegen)
+        assert indexed_struct.c_repr() == "(*ptr_ptr)[0]"
+        assert CVariableField(indexed_struct, self.field, False, codegen=self.codegen).c_repr() == (
+            "(*ptr_ptr)[0].field_0"
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestPointerAssignmentCasts(unittest.TestCase):
+    @staticmethod
+    def _decompile(binary: str, addr: int) -> str:
+        proj = angr.Project(os.path.join(test_location, "x86_64", binary), auto_load_libs=False)
+        cfg = proj.analyses.CFGFast(normalize=True, data_references=True, show_progressbar=not WORKER)
+        proj.analyses.CompleteCallingConventions(recover_variables=True, cfg=cfg.model)
+        dec = proj.analyses[angr.analyses.Decompiler].prep(fail_fast=True)(cfg.functions[addr], cfg=cfg.model)
+        assert dec.codegen is not None and dec.codegen.text is not None
+        print_decompilation_result(dec)
+        return dec.codegen.text
+
+    def test_pointer_integer_assignments(self):
+        # add_fs_type recovers xmalloc's result and fs_select_list as integers.
+        text = self._decompile("decompiler/df.o", 0x4002E0)
+        assert "unsigned long long *ptr;" in text
+        assert "ptr = (unsigned long long *)xmalloc(16);" in text
+        assert "fs_select_list = (unsigned long long)ptr;" in text
+
+    def test_incompatible_pointer_assignments(self):
+        # vec_push reads and writes a vector field through unsigned int pointers.
+        text = self._decompile("decompiler/known_patterns_stl5", 0x401570)
+        assert "v2 = (unsigned int *)a0[1];" in text
+        assert "a0[1] = (struct st_401570_0 *)v3;" in text
+        assert "v3 = v2 + 1;" in text
+
+    def test_declared_type_controls_pointer_conversions(self):
+        proj = angr.Project(os.path.join(test_location, "x86_64", "fauxware"), auto_load_libs=False)
+        cfg = proj.analyses.CFGFast(normalize=True)
+        codegen = proj.analyses.Decompiler(cfg.functions["main"], cfg=cfg.model).codegen
+        assert isinstance(codegen, CStructuredCodeGenerator) and codegen.cfunc is not None
+        func = codegen.cfunc
+        word = SimTypeLongLong(signed=False).with_arch(proj.arch)
+        pointer = SimTypePointer(SimTypeChar()).with_arch(proj.arch)
+        # The assignment accesses the parameter as a word, but C declares it as a pointer.
+        arg = func.arg_list[0]
+        param = CVariable(arg.variable, arg.unified_variable, variable_type=word, codegen=codegen)
+        func.functy = SimTypeFunction([pointer], word).with_arch(proj.arch)
+        func.refresh()
+        one = CConstant(1, word, codegen=codegen)
+        zero = CConstant(0, word, codegen=codegen)
+        assert CAssignment(param, one, codegen=codegen).c_repr() == f"{param.name} = (char *)1;\n"
+        assert CAssignment(param, zero, codegen=codegen).c_repr() == f"{param.name} = 0;\n"
+        assert CReturn(param, codegen=codegen).c_repr() == f"return (unsigned long long){param.name};\n"
+
+        # Only the fixed argument converts to the declared parameter type.
+        proto = SimTypeFunction([pointer], word, variadic=True).with_arch(proj.arch)
+        callee = cfg.functions["main"]
+        callee.prototype = proto
+        callee.prototype_source = PrototypeSource.USER
+        call = CFunctionCall("main", callee, [one, one], codegen=codegen)
+        assert call.c_repr() == "main((char *)1, 1)"
+        callee.prototype_source = PrototypeSource.GUESSED
+        assert call.c_repr() == "main(1, 1)"
+
+        # Indexing the address of a local uses the element width of the access, even for a wider declaration.
+        byte = CVariable(arg.variable, arg.unified_variable, variable_type=SimTypeChar(), codegen=codegen)
+        address = CUnaryOp("Reference", byte, codegen=codegen)
+        indexed = c.CIndexedVariable(address, one, codegen=codegen)
+        c.PointerArithmeticFixer().handle(indexed)
+        c.MakeTypecastsImplicit().handle(indexed)
+        assert indexed.c_repr() == f"((char *)&{param.name})[1]"
 
 
 class TestSimpleCastQualification(unittest.TestCase):
@@ -784,6 +1348,60 @@ class TestTypeLayoutKey(unittest.TestCase):
         assert backward[::-1] == forward
 
 
+class TestStructDefinitionOrder(unittest.TestCase):
+    """
+    A struct that another struct holds by value has to be defined first, whatever order the layout key gives.
+    """
+
+    def _assert_order(self, given: list, expected: list):
+        ordered = _define_structs_before_their_holders(given)
+        assert [id(ty) for ty in ordered] == [id(ty) for ty in expected], [ty.name for ty in ordered]
+
+    def test_a_member_held_by_value_moves_ahead_of_its_holder(self):
+        link = SimStruct({"next": SimTypeInt()}, name="link")
+        head = SimStruct({"list": link, "offset": SimTypeInt()}, name="head")
+        other = SimStruct({"v": SimTypeInt()}, name="other")
+        self._assert_order([head, other, link], [link, head, other])
+
+    def test_an_order_that_already_works_is_kept(self):
+        link = SimStruct({"next": SimTypeInt()}, name="link")
+        head = SimStruct({"list": link}, name="head")
+        other = SimStruct({"v": SimTypeInt()}, name="other")
+        self._assert_order([other, link, head], [other, link, head])
+
+    def test_a_pointer_member_does_not_move_anything(self):
+        link = SimStruct({"v": SimTypeInt()}, name="link")
+        head = SimStruct({"p": SimTypePointer(link)}, name="head")
+        self._assert_order([head, link], [head, link])
+
+    def test_array_union_and_anonymous_members_hold_by_value(self):
+        elem = SimStruct({"v": SimTypeInt()}, name="elem")
+        in_union = SimStruct({"v": SimTypeInt()}, name="in_union")
+        in_anon = SimStruct({"v": SimTypeInt()}, name="in_anon")
+        anon = SimStruct({"x": in_anon}, anonymous=True)
+        union = SimUnion({"u": in_union, "w": SimTypeInt()})
+        holder = SimStruct({"a": SimTypeArray(elem, 2), "b": union, "c": anon}, name="holder")
+        self._assert_order([holder, in_anon, in_union, elem], [elem, in_union, in_anon, holder])
+
+    def test_a_chain_is_defined_innermost_first(self):
+        inner = SimStruct({"v": SimTypeInt()}, name="inner")
+        middle = SimStruct({"i": inner}, name="middle")
+        outer = SimStruct({"m": middle}, name="outer")
+        self._assert_order([outer, middle, inner], [inner, middle, outer])
+
+    def test_a_reference_by_name_moves_the_definition_of_that_name(self):
+        # an empty struct of the same name stands for a definition made elsewhere
+        defined = SimStruct({"next": SimTypeInt()}, name="link")
+        reference = SimStruct({}, name="link")
+        head = SimStruct({"list": reference}, name="head")
+        self._assert_order([head, defined], [defined, head])
+
+    def test_a_struct_that_holds_itself_does_not_recurse(self):
+        loop = SimStruct({}, name="loop")
+        loop.fields["self"] = loop
+        self._assert_order([loop], [loop])
+
+
 class TestArrayReturnType(unittest.TestCase):
     """C has no array return type, so the C view adjusts one to a pointer."""
 
@@ -883,3 +1501,97 @@ class TestPointerStepInCommaExpression(unittest.TestCase):
         for dst, _, step in comma_steps:
             assert re.search(rf"unsigned int \*{dst};", text) is not None
             assert step == "1", f"{dst} stepped by {step} bytes inside the comma expression"
+
+
+class TestWideningKeepsCast(unittest.TestCase):
+    def test_widening_single_precision_product(self):
+        # Two cvtsd2ss instructions and mulss round before cvtss2sd widens the result for the store.
+        path = os.path.join(test_location, "decompiler_fp", "narrow_product_amd64.o")
+        proj = angr.Project(path, auto_load_libs=False)
+        cfg = proj.analyses.CFGFast(normalize=True, data_references=True)
+        proj.analyses.CompleteCallingConventions(cfg=cfg.model, recover_variables=True)
+        dec = proj.analyses.Decompiler(cfg.functions["narrow_product"], cfg=cfg.model)
+        assert dec.codegen is not None and dec.codegen.text is not None
+        print_decompilation_result(dec)
+        assert re.search(r"\*\(double \*\)\w+ = \(float\)\w+ \* \(float\)\w+;", dec.codegen.text)
+
+    def test_sign_extension_of_product_before_unsigned_division(self):
+        # catgets computes the dividend with mul w6, w1, w2 followed by sxtw x6, w6 and udiv.
+        path = os.path.join(test_location, "aarch64", "libc.so.6")
+        proj, cfg = load_project_with_scoped_cfg(
+            path, 0x4323B8, window=0x100, expand_call_tree=False, project_kwargs={"auto_load_libs": False}
+        )
+        dec = proj.analyses.Decompiler(cfg.functions[0x4323B8], cfg=cfg.model)
+        assert dec.codegen is not None and dec.codegen.text is not None
+        print_decompilation_result(dec)
+        assert re.search(r"\(unsigned long long\)\(int\)\(\(unsigned int\)\w+ \* \w+\) / \w+", dec.codegen.text)
+
+    def test_sign_extension_before_square(self):
+        # fmt_paragraph twice sign-extends r14d before squaring r14 and shifting right by one.
+        path = os.path.join(test_location, "x86_64", "decompiler", "fmt")
+        proj, cfg = load_project_with_scoped_cfg(
+            path, 0x401F00, window=0x200, expand_call_tree=False, project_kwargs={"auto_load_libs": False}
+        )
+        dec = proj.analyses.Decompiler(cfg.functions[0x401F00], cfg=cfg.model)
+        assert dec.codegen is not None and dec.codegen.text is not None
+        print_decompilation_result(dec)
+        # Both unsigned operands need the signed interpretation. One widening promotes the other operand.
+        squares = re.findall(r"(\(long long\))?\(int\)(\w+) \* (\(long long\))?\(int\)\2 >> 1;", dec.codegen.text)
+        assert len(squares) == 2
+        assert all(left or right for left, _, right in squares)
+
+    def test_int_sum_stored_to_long_long_is_sign_extended(self):
+        # known_patterns_stl4's main initializes a Pair's long long field from argc + 2 (lea eax, [r12 + 2]; cdqe).
+        # the decompiled code keeps argc in an unsigned int variable, so without its (int) cast the sum zero-extends.
+        bin_path = os.path.join(test_location, "x86_64", "decompiler", "known_patterns_stl4")
+        proj = angr.Project(bin_path, auto_load_libs=False)
+        cfg = proj.analyses.CFGFast(normalize=True, data_references=True)
+        proj.analyses.CompleteCallingConventions(cfg=cfg.model, recover_variables=True)
+        dec = proj.analyses[angr.analyses.Decompiler].prep(fail_fast=True)(cfg.functions["main"], cfg=cfg.model)
+        assert dec.codegen is not None and dec.codegen.text is not None
+        print_decompilation_result(dec)
+        assert re.search(r"= \(int\)\(\w+ \+ 2\);", dec.codegen.text) is not None
+
+    def test_int_plus_wide_constant_is_not_truncated(self):
+        # set_block stores (long long)first + 0x100000000 (movsxd; movabs 0x100000000; add; 64-bit store). The AIL
+        # must add the constant after widening. Casting the sum to int would discard the entire constant.
+        bin_path = os.path.join(test_location, "x86_64", "decompiler", "widened_int_plus_wide_constant")
+        proj = angr.Project(bin_path, auto_load_libs=False)
+        cfg = proj.analyses.CFGFast(normalize=True, data_references=True)
+        proj.analyses.CompleteCallingConventions(cfg=cfg.model, recover_variables=True)
+        dec = proj.analyses[angr.analyses.Decompiler].prep(fail_fast=True)(cfg.functions["set_block"], cfg=cfg.model)
+        assert dec.codegen is not None and dec.codegen.text is not None
+        print_decompilation_result(dec)
+        assert re.search(r"= \w+ \+ 0x100000000;", dec.codegen.text) is not None
+        # Dropping both casts can accidentally print the right expression even if AIL truncated the constant.
+        assert dec.clinic is not None and dec.clinic.graph is not None
+        store = next(
+            stmt
+            for block in dec.clinic.graph
+            for stmt in block.statements
+            if isinstance(stmt, Stmt.Store) and stmt.size == 8
+        )
+        assert isinstance(store.data, Expr.BinaryOp) and store.data.op == Expr.BinaryOpKind.Add
+        assert store.data.bits == 64
+
+
+class TestVoidPointerConstantOffset(unittest.TestCase):
+    def test_load_through_void_pointer_is_a_byte_offset_cast(self):
+        # mirai's main: `util_strlen(args[1])`, with args recovered as void*. The 8-byte load at byte 8 must
+        # print as a char* byte offset, not as the subscript `(long long)v21[8]`, which C rejects.
+        bin_path = os.path.join(test_location, "x86_64", "decompiler", "decbench_mirai_O2_noinline")
+        proj, cfg = load_project_with_scoped_cfg(bin_path, 0x402640)
+        func = cfg.functions[0x402640]
+        assert func.name == "main.cold"
+        dec = proj.analyses[angr.analyses.Decompiler].prep(fail_fast=True)(func, cfg=cfg.model)
+        assert dec.codegen is not None and dec.codegen.text is not None
+        print_decompilation_result(dec)
+        text = dec.codegen.text
+
+        void_ptrs = re.findall(r"^\s*void\* (\w+);", text, re.MULTILINE)
+        assert void_ptrs, text
+        for name in void_ptrs:
+            assert re.search(rf"(?<![\w.>]){name}\[", text) is None, f"{name} is void* and must not be subscripted"
+        m = re.search(r"util_strlen\(\*\(long long \*\)\(\(char \*\)(\w+) \+ 8\)\)", text)
+        assert m is not None, text
+        assert m.group(1) in void_ptrs

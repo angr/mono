@@ -21,6 +21,23 @@ class TestRDARegressions(TestCase):
     Test misc regressions for the ReachingDefinitionsAnalysis.
     """
 
+    def test_empty_thumb_block_preserves_definitions(self):
+        binary = os.path.join(bin_location, "tests", "armel", "lwip_tcpecho_bm.elf")
+        proj = angr.Project(binary, auto_load_libs=False)
+        cfg = proj.analyses[CFGFast].prep()(normalize=True)
+        func = cfg.functions["__udivmoddi4"]
+        # The fallthrough of cbnz at 0x7e9 is a Thumb UDF with no lifted instructions.
+        node = func.get_node(0x7EB)
+        assert node is not None and node.size == 0
+
+        before = ("node", node.addr, OP_BEFORE)
+        after = ("node", node.addr, OP_AFTER)
+        rda = proj.analyses[ReachingDefinitionsAnalysis].prep(fail_fast=True)(func, observation_points=[before, after])
+        r4 = proj.arch.registers["r4"]
+        incoming = rda.observed_results[before].get_register_definitions(*r4)
+        assert {d.codeloc.ins_addr for d in incoming} == {0x70B}
+        assert rda.observed_results[after].get_register_definitions(*r4) == incoming
+
     def test_concat_of_a_multivalues_with_itself(self):
         """
         Iop_16HLto32(t, t) reads the same VEX temporary for both operands, and _expr_bv() returns the live
@@ -46,6 +63,41 @@ class TestRDARegressions(TestCase):
 
         # Used to raise RuntimeError("dictionary changed size during iteration").
         proj.analyses[ReachingDefinitionsAnalysis].prep()(subject=cfg.functions[func_addr], observe_all=False)
+
+    def test_vector_comparison_keeps_the_vex_result_width(self):
+        """
+        A NEON comparison such as Iop_CmpGT8Sx8 has no handler of its own, so the
+        longest-prefix dispatch in _handle_expr_Binop sends it to the scalar CmpGT
+        handler. Its result is a per-lane mask as wide as the operands, not a condition
+        bit, so a one-bit answer contradicts the tmp's declared I64 type and the next
+        statement that combines that tmp with anything of the declared width raises
+        ClaripyOperationError inside claripy.
+        """
+        # The two ARM entries raise before the fix. The x86 ones do not -- nothing in
+        # their blocks consumes the mask at its declared width -- but they pin the same
+        # contract on the CmpEQ and CmpLE handlers, which NEON does not reach here.
+        for arch, filename, block_addr, op in [
+            ("armhf", "float_int_conversion.elf", 0xC83B, "Iop_CmpGT8Sx8"),
+            ("armel", "i2c_master_read-nucleol152re.elf", 0x800254F, "Iop_CmpGT8Ux8"),
+            ("i386", "test_arrays.exe", 0x40C489, "Iop_CmpEQ8x16"),
+            ("i386", "test_arrays.exe", 0x409FE2, "Iop_CmpLE64Fx2"),
+        ]:
+            with self.subTest(filename=filename, op=op):
+                path = os.path.join(bin_location, "tests", arch, filename)
+                proj = angr.Project(path, auto_load_libs=False)
+                block = proj.factory.block(block_addr)
+
+                binops = {
+                    stmt.data.op
+                    for stmt in block.vex.statements
+                    if isinstance(stmt, pyvex.stmt.WrTmp) and isinstance(stmt.data, pyvex.expr.Binop)
+                }
+                assert op in binops, f"{filename} no longer carries {op} at {block_addr:#x}"
+
+                # Raised ClaripyOperationError("args' length must all be equal") before the
+                # scalar comparison handlers started respecting expr.result_size().
+                rda = proj.analyses[ReachingDefinitionsAnalysis].prep()(subject=block)
+                assert rda.model is not None
 
     def test_load_multiple_concrete_addresses(self):
         """

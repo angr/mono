@@ -38,12 +38,35 @@ from angr.analyses.decompiler.utils import (
 )
 from angr.errors import AngrDecompilationError
 from angr.knowledge_plugins.cfg import IndirectJump
+from angr.utils.ssa import AILBlacklistExprTypeWalker
+from angr.utils.ssa.tmp_uses_collector import TmpUsesCollector
 
 if TYPE_CHECKING:
     from angr.analyses.decompiler.region_overlay import RegionOverlay
     from angr.knowledge_plugins.functions import Function
 
 _l = logging.getLogger(__name__)
+
+
+def _tmp_crosses_split(statements, start_idx: int, split_idx: int) -> bool:
+    """
+    True when a temporary defined at or after ``start_idx`` and before ``split_idx`` is read after
+    ``split_idx``. Cutting a block there would separate that definition from its use, and AIL
+    temporaries do not cross block boundaries.
+    """
+    defined = set()
+    for stmt in statements[start_idx:split_idx]:
+        if isinstance(stmt, ailment.Stmt.Assignment) and isinstance(stmt.dst, ailment.Expr.Tmp):
+            defined.add(stmt.dst.tmp_idx)
+        elif isinstance(stmt, ailment.Stmt.CAS):
+            for old_val in (stmt.old_lo, stmt.old_hi):
+                if isinstance(old_val, ailment.Expr.Tmp):
+                    defined.add(old_val.tmp_idx)
+    if not defined:
+        return False
+    collector = TmpUsesCollector()
+    collector.walk(ailment.Block(0, 0, statements=list(statements[split_idx + 1 :])))
+    return any(tmp_idx in defined for tmp_idx, _ in collector.tmp_and_uselocs)
 
 
 class StructurerBase(Analysis):
@@ -247,14 +270,6 @@ class StructurerBase(Analysis):
                         # remove the last statement
                         block.statements = block.statements[:-1]
 
-        def _handle_Loop(node: LoopNode, parent=None, index=0, label=None):
-            # if a node inside this loop node has a goto that goes to the end of the outer switch-case, we will
-            # convert the goto into a break node, and then add a break node at the end of this switch-case.
-            # of course, this only works if all nodes either end with a return or a goto that goes to the end of the
-            # outer switch-case. we detect it first.
-            # TODO: Implement the above logic
-            return walker._handle_Loop(node, parent=parent, index=index, label=label)
-
         def _handle_SwitchCase(node: SwitchCaseNode, parent=None, index=0, label=None):
             # if a node inside this switch-case has a goto that goes to the end of the outer switch-case, we will
             # convert the goto into a break node, and then add a break node at the end of this switch-case.
@@ -265,7 +280,8 @@ class StructurerBase(Analysis):
 
         handlers = {
             ailment.Block: _rewrite_gotos,
-            LoopNode: _handle_Loop,
+            # A break inside a nested loop would leave the loop and resume in the same case.
+            LoopNode: lambda node, **kwargs: None,
             SwitchCaseNode: _handle_SwitchCase,
         }
 
@@ -306,155 +322,96 @@ class StructurerBase(Analysis):
         return seq
 
     @staticmethod
+    def _fold_conditional_fallthrough(
+        block: ailment.Block,
+        stmt: ailment.Stmt.ConditionalJump,
+        successor: BaseNode | MultiNode | ailment.Block,
+        manager: Manager,
+    ) -> None:
+        """Keep the non-fall-through target on the true arm, or just the condition's effects if neither arm jumps."""
+        # Distinct addresses already disambiguate the two edges. A duplicated block may have
+        # a fresh index, so use it only to distinguish same-address arms or check the last arm.
+        true_addr = stmt.true_target.value if isinstance(stmt.true_target, ailment.Expr.Const) else None
+        false_addr = stmt.false_target.value if isinstance(stmt.false_target, ailment.Expr.Const) else None
+        if successor.addr is None or successor.addr not in (true_addr, false_addr):
+            return
+        entry = None
+        if stmt.true_target is None or stmt.false_target is None or true_addr == false_addr:
+            entry = StructurerBase._first_block(successor)
+
+        if true_addr == successor.addr and (entry is None or entry.idx == stmt.true_target_idx):
+            target, idx = stmt.false_target, stmt.false_target_idx
+            invert = True
+        elif false_addr == successor.addr and (entry is None or entry.idx == stmt.false_target_idx):
+            target, idx = stmt.true_target, stmt.true_target_idx
+            invert = False
+        else:
+            return
+
+        if target is None:
+            # A previous pass already removed the other arm. Only an unconditionally evaluated call can
+            # stand alone. In particular, pulling a call out of a short-circuit expression would unguard it.
+            expr = stmt.condition
+            while isinstance(expr, ailment.Expr.UnaryOp) and expr.op == ailment.UnaryOpKind.Not:
+                expr = expr.operand
+            if isinstance(expr, ailment.Expr.BinaryOp) and expr.op in ailment.Expr.COMPARISON_OPS:
+                left, right = expr.operands
+                if isinstance(right, ailment.Expr.Const):
+                    expr = left
+                elif isinstance(left, ailment.Expr.Const):
+                    expr = right
+            if isinstance(expr, ailment.Expr.Call):
+                block.statements[-1] = ailment.Stmt.SideEffectStatement(stmt.idx, expr, **{**stmt.tags, **expr.tags})
+                return
+
+            effects = AILBlacklistExprTypeWalker(
+                (
+                    ailment.Expr.Call,
+                    ailment.Expr.DirtyExpression,
+                    ailment.Expr.MultiStatementExpression,
+                    ailment.Expr.Load,
+                    ailment.Expr.Let,
+                )
+            )
+            effects.walk_expression(stmt.condition)
+            if not effects.has_blacklisted_exprs:
+                block.statements.pop()
+                return
+            if stmt.true_target is not None:
+                return
+            target, idx = stmt.false_target, stmt.false_target_idx
+            invert = True
+
+        condition = stmt.condition
+        if invert:
+            condition = ailment.Expr.UnaryOp(manager.next_atom(), ailment.UnaryOpKind.Not, condition)
+        block.statements[-1] = ailment.Stmt.ConditionalJump(
+            stmt.idx, condition, target, None, true_target_idx=idx, **stmt.tags
+        )
+
+    @staticmethod
     def remove_redundant_jumps(seq, ail_manager: Manager):
-        """
-        Remove all redundant jumps.
+        """Remove jumps to the next node in a sequence or multi-node."""
 
-        :param SequenceNode seq:    The SequenceNode instance to handle.
-        :param Manager ail_manager: The AIL manager to create new atoms if needed.
-        :return:                    A processed SequenceNode.
-        """
+        def _handle_sequence(node: SequenceNode | MultiNode, **kwargs):
+            for current, successor in zip(node.nodes, node.nodes[1:]):
+                if isinstance(current, MultiNode) and current.nodes:
+                    current = current.nodes[-1]
+                if not isinstance(current, ailment.Block) or not current.statements:
+                    continue
+                stmt = current.statements[-1]
+                if isinstance(stmt, ailment.Stmt.Jump):
+                    if isinstance(stmt.target, ailment.Expr.Const) and stmt.target.value == successor.addr:
+                        current.statements.pop()
+                elif isinstance(stmt, ailment.Stmt.ConditionalJump):
+                    StructurerBase._fold_conditional_fallthrough(current, stmt, successor, ail_manager)
 
-        def _handle_Sequence(node: SequenceNode, **kwargs):
-            if len(node.nodes) > 1:
-                for i in range(len(node.nodes) - 1):
-                    this_node = node.nodes[i]
-                    jump_stmt: ailment.Stmt.Jump | ailment.Stmt.ConditionalJump | None = None
-                    if (
-                        isinstance(this_node, ailment.Block)
-                        and this_node.statements
-                        and isinstance(this_node.statements[-1], (ailment.Stmt.Jump, ailment.Stmt.ConditionalJump))
-                    ):
-                        jump_stmt = this_node.statements[-1]  # type: ignore
-                    elif (
-                        isinstance(this_node, MultiNode)
-                        and this_node.nodes
-                        and isinstance(this_node.nodes[-1], ailment.Block)
-                        and this_node.nodes[-1].statements
-                        and isinstance(
-                            this_node.nodes[-1].statements[-1], (ailment.Stmt.Jump, ailment.Stmt.ConditionalJump)
-                        )
-                    ):
-                        this_node = this_node.nodes[-1]
-                        jump_stmt = this_node.statements[-1]  # type: ignore
-
-                    if isinstance(jump_stmt, ailment.Stmt.Jump):
-                        assert isinstance(this_node, ailment.Block)
-                        next_node = node.nodes[i + 1]
-                        if (
-                            isinstance(jump_stmt.target, ailment.Expr.Const)
-                            and jump_stmt.target.value == next_node.addr
-                        ):
-                            # this goto is useless
-                            this_node.statements = this_node.statements[:-1]
-                    elif isinstance(jump_stmt, ailment.Stmt.ConditionalJump):
-                        assert isinstance(this_node, ailment.Block)
-                        next_node = node.nodes[i + 1]
-                        if (
-                            isinstance(jump_stmt.true_target, ailment.Expr.Const)
-                            and jump_stmt.true_target.value == next_node.addr
-                        ):
-                            # remove the true target
-                            this_node.statements[-1] = ailment.Stmt.ConditionalJump(
-                                jump_stmt.idx,
-                                ailment.Expr.UnaryOp(
-                                    ail_manager.next_atom(), ailment.Expr.UnaryOpKind.Not, jump_stmt.condition
-                                ),
-                                jump_stmt.false_target,
-                                None,
-                                true_target_idx=jump_stmt.false_target_idx,
-                                **jump_stmt.tags,
-                            )
-                        elif (
-                            isinstance(jump_stmt.false_target, ailment.Expr.Const)
-                            and jump_stmt.false_target.value == next_node.addr
-                        ):
-                            # remove the false target
-                            this_node.statements[-1] = ailment.Stmt.ConditionalJump(
-                                jump_stmt.idx,
-                                jump_stmt.condition,
-                                jump_stmt.true_target,
-                                None,
-                                true_target_idx=jump_stmt.true_target_idx,
-                                **jump_stmt.tags,
-                            )
-
+            if isinstance(node, MultiNode):
+                return walker._handle_MultiNode(node, **kwargs)
             return walker._handle_Sequence(node, **kwargs)
 
-        def _handle_MultiNode(node: MultiNode, **kwargs):
-            if len(node.nodes) > 1:
-                for i in range(len(node.nodes) - 1):
-                    this_node = node.nodes[i]
-                    jump_stmt: ailment.Stmt.Jump | ailment.Stmt.ConditionalJump | None = None
-                    if (
-                        isinstance(this_node, ailment.Block)
-                        and this_node.statements
-                        and isinstance(this_node.statements[-1], (ailment.Stmt.Jump, ailment.Stmt.ConditionalJump))
-                    ):
-                        jump_stmt = this_node.statements[-1]
-                    elif (
-                        isinstance(this_node, MultiNode)
-                        and this_node.nodes
-                        and isinstance(this_node.nodes[-1], ailment.Block)
-                        and this_node.nodes[-1].statements
-                        and isinstance(
-                            this_node.nodes[-1].statements[-1], (ailment.Stmt.Jump, ailment.Stmt.ConditionalJump)
-                        )
-                    ):
-                        jump_stmt = this_node.nodes[-1].statements[-1]
-                        this_node = this_node.nodes[-1]
-
-                    if isinstance(jump_stmt, ailment.Stmt.Jump):
-                        assert isinstance(this_node, ailment.Block)
-                        next_node = node.nodes[i + 1]
-                        if (
-                            isinstance(jump_stmt.target, ailment.Expr.Const)
-                            and jump_stmt.target.value == next_node.addr
-                        ):
-                            # this goto is useless
-                            this_node.statements = this_node.statements[:-1]
-                    elif isinstance(jump_stmt, ailment.Stmt.ConditionalJump):
-                        assert isinstance(this_node, ailment.Block)
-                        next_node = node.nodes[i + 1]
-                        if (
-                            isinstance(jump_stmt.true_target, ailment.Expr.Const)
-                            and jump_stmt.true_target.value == next_node.addr
-                        ):
-                            # remove the true target
-                            this_node.statements[-1] = ailment.Stmt.ConditionalJump(
-                                jump_stmt.idx,
-                                ailment.Expr.UnaryOp(
-                                    ail_manager.next_atom(), ailment.Expr.UnaryOpKind.Not, jump_stmt.condition
-                                ),
-                                jump_stmt.false_target,
-                                None,
-                                true_target_idx=jump_stmt.false_target_idx,
-                                **jump_stmt.tags,
-                            )
-                        elif (
-                            isinstance(jump_stmt.false_target, ailment.Expr.Const)
-                            and jump_stmt.false_target.value == next_node.addr
-                        ):
-                            # remove the false target
-                            this_node.statements[-1] = ailment.Stmt.ConditionalJump(
-                                jump_stmt.idx,
-                                jump_stmt.condition,
-                                jump_stmt.true_target,
-                                None,
-                                true_target_idx=jump_stmt.false_target_idx,
-                                **jump_stmt.tags,
-                            )
-
-            return walker._handle_MultiNode(node, **kwargs)
-
-        handlers = {
-            SequenceNode: _handle_Sequence,
-            MultiNode: _handle_MultiNode,
-        }
-
-        walker = SequenceWalker(handlers=handlers)
+        walker = SequenceWalker(handlers={SequenceNode: _handle_sequence, MultiNode: _handle_sequence})
         walker.walk(seq)
-
         return seq
 
     def _rewrite_conditional_jumps_to_breaks(self, loop_node, successor_addrs):
@@ -478,6 +435,14 @@ class StructurerBase(Analysis):
                     and isinstance(stmt.target, ailment.Expr.Const)
                     and parent.nodes[index + 1].addr == stmt.target.value
                 ):
+                    continue
+                if _tmp_crosses_split(node.statements, last_nonjump_stmt_idx, stmt_idx):
+                    # rewriting this jump into a break cuts the block open here, and the piece after the cut
+                    # becomes a block of its own. AIL temporaries are block-local, so a temporary defined
+                    # before the cut and read after it leaves that piece reading one it does not define, and
+                    # block simplification raises on the missing definition. A rep-prefixed string instruction
+                    # lifts to exactly that shape: its counter guard is an internal branch between statements
+                    # of the one instruction. Leave the jump alone; it stays a goto.
                     continue
                 targets = extract_jump_targets(stmt)
                 if any(target in successor_addrs for target in targets):
@@ -513,8 +478,11 @@ class StructurerBase(Analysis):
                         new_nodes.append(break_node)
 
             if new_nodes:
-                if len(node.statements) - 1 > last_nonjump_stmt_idx:
-                    # insert the last node
+                if len(node.statements) - 1 >= last_nonjump_stmt_idx:
+                    # insert the last node. The slice below starts AT last_nonjump_stmt_idx, so the tail is
+                    # non-empty whenever that index is still within the block. A strict > skipped the tail
+                    # when exactly one statement followed the loop-exit jump, and the original block is
+                    # emptied below, so that statement was dropped without an error or a log message.
                     sub_block_statements = node.statements[last_nonjump_stmt_idx:]
                     new_sub_block = ailment.Block(
                         sub_block_statements[0].tags["ins_addr"],
@@ -530,8 +498,11 @@ class StructurerBase(Analysis):
                     new_nodes.append(new_sub_block)
 
                 # replace the original node with nodes in the new_nodes list
-                for new_node in reversed(new_nodes):
-                    insert_node(parent, "after", new_node, index)
+                # Container parents insert at a fixed index, so reverse insertion preserves order. An incomplete switch
+                # wraps its current child on each insertion instead, so its replacements must be inserted forward.
+                replacements = new_nodes if isinstance(parent, IncompleteSwitchCaseNode) else reversed(new_nodes)
+                for new_node in replacements:
+                    insert_node(parent, "after", new_node, index, label=label)
                 # remove the current node
                 node.statements = []
 
@@ -624,19 +595,11 @@ class StructurerBase(Analysis):
                 else:
                     walker._handle(node.nodes[-1], parent=node, index=len(node.nodes) - 1)
 
-        def _handle_MultiNode(node: MultiNode, parent=None, index=None, label=None, **kwargs):
-            if node.nodes:
-                if isinstance(node.nodes[-1], ContinueNode):
-                    node.nodes = node.nodes[:-1]
-                else:
-                    walker._handle(node.nodes[-1], parent=node, index=len(node.nodes) - 1)
-
         def _dummy(node, parent=None, index=None, label=None, **kwargs):
             return
 
         handlers = {
             SequenceNode: _handle_Sequence,
-            MultiNode: _handle_MultiNode,
             LoopNode: _dummy,
             SwitchCaseNode: _dummy,
         }
@@ -929,7 +892,7 @@ class StructurerBase(Analysis):
         )
 
     @staticmethod
-    def _first_block(node: BaseNode | ailment.Block) -> ailment.Block | None:
+    def _first_block(node: BaseNode | MultiNode | ailment.Block) -> ailment.Block | None:
         while isinstance(node, (SequenceNode, MultiNode)):
             if not node.nodes:
                 return None
@@ -1081,32 +1044,7 @@ class StructurerBase(Analysis):
             if isinstance(last_node.statements[-1], ailment.Stmt.Jump):
                 last_node.statements = last_node.statements[:-1]
             elif isinstance(last_node.statements[-1], ailment.Stmt.ConditionalJump):
-                last_stmt = last_node.statements[-1]
-                if isinstance(last_stmt.true_target, ailment.Expr.Const) and last_stmt.true_target.value == node_1.addr:
-                    new_stmt = ailment.Stmt.ConditionalJump(
-                        last_stmt.idx,
-                        ailment.Expr.UnaryOp(
-                            self.ail_manager.next_atom(), ailment.Expr.UnaryOpKind.Not, last_stmt.condition
-                        ),
-                        last_stmt.false_target,
-                        None,
-                        true_target_idx=last_stmt.false_target_idx,
-                        **last_stmt.tags,
-                    )
-                    last_node.statements[-1] = new_stmt
-                elif (
-                    isinstance(last_stmt.false_target, ailment.Expr.Const)
-                    and last_stmt.false_target.value == node_1.addr
-                ):
-                    new_stmt = ailment.Stmt.ConditionalJump(
-                        last_stmt.idx,
-                        last_stmt.condition,
-                        last_stmt.true_target,
-                        None,
-                        true_target_idx=last_stmt.true_target_idx,
-                        **last_stmt.tags,
-                    )
-                    last_node.statements[-1] = new_stmt
+                self._fold_conditional_fallthrough(last_node, last_node.statements[-1], node_1, self.ail_manager)
 
         if isinstance(node_0, SequenceNode):
             if isinstance(node_1, SequenceNode):

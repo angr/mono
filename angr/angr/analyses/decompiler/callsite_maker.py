@@ -52,6 +52,8 @@ if TYPE_CHECKING:
 
 l = logging.getLogger(name=__name__)
 
+_GETTEXT_MESSAGE_ARG_INDEX = {"gettext": 0, "dcgettext": 1}
+
 
 class CallSiteMaker:
     """
@@ -295,59 +297,10 @@ class CallSiteMaker:
         # Remove the old call statement
         new_stmts = self.block.statements[:-1]
 
-        # remove the statement that stores the return address
-        if self.project.arch.call_pushes_ret:
-            # check if the last statement is storing the return address onto the top of the stack
-            for stmt_idx_r, the_stmt in enumerate(reversed(new_stmts)):
-                stmt_idx = len(new_stmts) - 1 - stmt_idx_r
-                if isinstance(the_stmt, Stmt.SideEffectStatement):
-                    break
-                if isinstance(the_stmt, Stmt.Assignment):
-                    if not (isinstance(the_stmt.dst, Expr.VirtualVariable) and the_stmt.dst.was_stack):
-                        continue
-                    src = the_stmt.src
-                    varid = the_stmt.dst.varid
-                elif isinstance(the_stmt, Stmt.Store):
-                    src = the_stmt.data
-                    varid = None
-                else:
-                    continue
-                if isinstance(src, Expr.Const) and src.value == self.block.addr + self.block.original_size:
-                    # yes it is!
-                    if varid is not None:
-                        self.removed_vvar_ids.add(varid)
-                    new_stmts = new_stmts[:stmt_idx] + new_stmts[stmt_idx + 1 :]
-                    break
-        else:
-            # if there is an lr register...
-            lr_offset = None
-            if archinfo.arch_arm.is_arm_arch(self.project.arch) or self.project.arch.name in {"PPC32", "PPC64"}:
-                lr_offset = self.project.arch.registers["lr"][0]
-            elif self.project.arch.name in {"MIPS32", "MIPS64"}:
-                lr_offset = self.project.arch.registers["ra"][0]
-            # remove the assignment to the lr register
-            if lr_offset is not None:
-                for stmt_idx_r, the_stmt in enumerate(reversed(new_stmts)):
-                    stmt_idx = len(new_stmts) - 1 - stmt_idx_r
-                    if isinstance(the_stmt, Stmt.SideEffectStatement):
-                        break
-                    if not isinstance(the_stmt, Stmt.Assignment):
-                        continue
-                    if isinstance(the_stmt.dst, Expr.Register) and the_stmt.dst.reg_offset == lr_offset:
-                        varid = None
-                    elif (
-                        isinstance(the_stmt.dst, Expr.VirtualVariable)
-                        and the_stmt.dst.was_reg
-                        and the_stmt.dst.reg_offset == lr_offset
-                    ):
-                        varid = the_stmt.dst.varid
-                    else:
-                        continue
-                    # found it
-                    new_stmts = new_stmts[:stmt_idx] + new_stmts[stmt_idx + 1 :]
-                    if varid is not None:
-                        self.removed_vvar_ids.add(varid)
-                    break
+        # Clinic makes call sites more than once. An earlier live write may have the very same value.
+        tags = call_expr.tags.copy()
+        if not tags.get("return_addr_assignment_removed") and self._remove_return_addr_assignment(new_stmts):
+            tags["return_addr_assignment_removed"] = True
 
         # calculate stack offsets for arguments that are put on the stack. these offsets will be consumed by
         # simplification steps in the future, which may decide to remove statements that store arguments on the stack.
@@ -439,7 +392,6 @@ class CallSiteMaker:
                 ):
                     fp_ret_expr = fp_ret_expr.copy_with(bits=ret_type_bits)
 
-        tags = call_expr.tags.copy()
         tags.pop("arg_vvars", None)
         if func is not None:
             tags["is_prototype_guessed"] = func.is_prototype_guessed_for(self.flavor)
@@ -510,6 +462,48 @@ class CallSiteMaker:
         new_block = self.block.copy(statements=new_stmts)
 
         self.result_block = new_block
+
+    def _remove_return_addr_assignment(self, stmts: list[Stmt.Statement]) -> bool:
+        """Remove the call's write of its fall-through address, if present."""
+        arch = self.project.arch
+        if self.block.original_size is None or (not arch.call_pushes_ret and arch.lr_offset is None):
+            return False
+
+        return_addr = self.block.addr + self.block.original_size
+        for idx in range(len(stmts) - 1, -1, -1):
+            stmt = stmts[idx]
+            if isinstance(stmt, Stmt.SideEffectStatement):
+                break
+            if arch.call_pushes_ret:
+                if isinstance(stmt, Stmt.Store):
+                    src = stmt.data
+                elif (
+                    isinstance(stmt, Stmt.Assignment)
+                    and isinstance(stmt.dst, Expr.VirtualVariable)
+                    and stmt.dst.was_stack
+                ):
+                    src = stmt.src
+                else:
+                    continue
+                if not isinstance(src, Expr.Const) or src.value != return_addr:
+                    continue
+            else:
+                if not isinstance(stmt, Stmt.Assignment):
+                    continue
+                dst = stmt.dst
+                if not (isinstance(dst, Expr.Register) or (isinstance(dst, Expr.VirtualVariable) and dst.was_reg)):
+                    continue
+                if dst.reg_offset != arch.lr_offset:
+                    continue
+                # Only the last definition reaches the call. Earlier writes may be scratch values.
+                if not isinstance(stmt.src, Expr.Const) or stmt.src.value != return_addr:
+                    break
+
+            if isinstance(stmt, Stmt.Assignment) and isinstance(stmt.dst, Expr.VirtualVariable):
+                self.removed_vvar_ids.add(stmt.dst.varid)
+            del stmts[idx]
+            return True
+        return False
 
     def _is_declared_void(self, func: Function) -> bool:
         """
@@ -757,8 +751,37 @@ class CallSiteMaker:
 
         return s
 
+    def _find_format_string(self, value: Expr.Expression, resolved_vvars: set[int] | None = None) -> bytes | None:
+        if isinstance(value, Const) and isinstance(value.value, int):
+            return self._load_string(value.value) or None
+
+        if isinstance(value, Expr.VirtualVariable):
+            if self._reaching_definitions is None:
+                return None
+            if resolved_vvars is None:
+                resolved_vvars = set()
+            if value.varid in resolved_vvars:
+                return None
+            resolved_vvars.add(value.varid)
+            resolved = SRDAView(self._reaching_definitions).get_vvar_value(value)
+            if resolved is None or isinstance(resolved, Expr.Phi):
+                return None
+            return self._find_format_string(resolved, resolved_vvars)
+
+        if isinstance(value, Expr.Call) and value.args:
+            target = self._get_call_target(value)
+            if target is None or target not in self.kb.functions:
+                return None
+            callee = self.kb.functions[target]
+            message_arg_idx = _GETTEXT_MESSAGE_ARG_INDEX.get(callee.name)
+            if message_arg_idx is None or len(value.args) <= message_arg_idx:
+                return None
+            return self._find_format_string(value.args[message_arg_idx], resolved_vvars)
+
+        return None
+
     def _determine_variadic_arguments(self, func: Function, cc: SimCC, call_expr: Expr.Call) -> list[SimType]:
-        if "printf" in func.name or "scanf" in func.name:
+        if "printf" in func.name or "scanf" in func.name or func.name == "syslog":
             return self._determine_variadic_arguments_for_format_strings(func, cc, call_expr)
         return []
 
@@ -803,14 +826,12 @@ class CallSiteMaker:
                 l.warning("Unexpected type of argument type %s.", arg_loc.__class__)
                 continue
 
-            if not isinstance(value, Const) and call_expr.args is not None and len(call_expr.args) > fmt_arg_idx:
-                value = call_expr.args[fmt_arg_idx]
-            if isinstance(value, Const) and isinstance(value.value, int):
-                value = value.value
-            if isinstance(value, int):
-                fmt_str = self._load_string(value)
-                if fmt_str:
-                    break
+            if value is not None:
+                fmt_str = self._find_format_string(value)
+            if not fmt_str and call_expr.args is not None and len(call_expr.args) > fmt_arg_idx:
+                fmt_str = self._find_format_string(call_expr.args[fmt_arg_idx])
+            if fmt_str:
+                break
 
         if not fmt_str:
             return []
@@ -860,7 +881,7 @@ class CallSiteMaker:
             if isinstance(arg_loc, SimComboArg):
                 # A ComboArg spans across multiple locations (mostly stack) and represents a single
                 # variable (e.g. a double on i386 cdecl occupying two 4-byte stack slots).
-                # Try to merge contiguous stack locations into a single larger SimStackArg.
+                # Try to merge contiguous locations into a single larger argument.
                 stack_locs = [loc for loc in arg_loc.locations if isinstance(loc, SimStackArg)]
                 if len(stack_locs) == len(arg_loc.locations) and len(stack_locs) >= 2:
                     # All locations are stack-based -- merge into a single arg at the lowest offset
@@ -869,7 +890,34 @@ class CallSiteMaker:
                     total_size = sum(l.size for l in sorted_locs)
                     expanded_arg_locs.append(SimStackArg(base_offset, total_size))
                 else:
-                    expanded_arg_locs += arg_loc.locations
+                    reg_locs = [loc for loc in arg_loc.locations if type(loc) is SimRegArg]
+                    if self.project.arch.register_endness == archinfo.Endness.LE:
+                        contiguous = all(
+                            loc.check_offset(self.project.arch) == prev.check_offset(self.project.arch) + prev.size
+                            for prev, loc in zip(reg_locs, reg_locs[1:])
+                        )
+                        base_loc = reg_locs[0] if reg_locs else None
+                    elif self.project.arch.register_endness == archinfo.Endness.BE:
+                        contiguous = all(
+                            loc.check_offset(self.project.arch) + loc.size == prev.check_offset(self.project.arch)
+                            for prev, loc in zip(reg_locs, reg_locs[1:])
+                        )
+                        base_loc = reg_locs[-1] if reg_locs else None
+                    else:
+                        contiguous = False
+                        base_loc = None
+                    if len(reg_locs) == len(arg_loc.locations) and len(reg_locs) >= 2 and contiguous:
+                        assert base_loc is not None
+                        expanded_arg_locs.append(
+                            SimRegArg(
+                                base_loc.reg_name,
+                                arg_loc.size,
+                                reg_offset=base_loc.reg_offset,
+                                is_fp=arg_loc.is_fp,
+                            )
+                        )
+                    else:
+                        expanded_arg_locs += arg_loc.locations
             elif isinstance(arg_loc, SimStructArg):
                 for field_name in arg_loc.struct.fields:
                     if field_name not in arg_loc.locs:

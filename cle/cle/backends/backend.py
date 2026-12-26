@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
+from collections.abc import Iterator
 from io import BufferedReader
 from typing import TYPE_CHECKING, Any, BinaryIO
 
@@ -122,15 +123,15 @@ class Backend:
     :ivar str os:           The operating system this binary is meant to run under
     :ivar int mapped_base:  The base address of this object in virtual memory
     :ivar int mapped_address_bits: Number of bits in the flat address space used to map this object. This normally
-                                   matches ``arch.bits``, but a segmented architecture may use a wider address space
-                                   for analysis while keeping its native register width.
+                                   matches ``arch.bits``, but segmented architectures and outer containers may use a
+                                   wider address space for analysis while keeping the child's native register width.
     :ivar deps:             A list of names of shared libraries this binary depends on
     :ivar linking:          'dynamic' or 'static'
     :ivar linked_base:      The base address this object requests to be loaded at
     :ivar bool pic:         Whether this object is position-independent
     :ivar bool execstack:   Whether this executable has an executable stack
     :ivar str provides:     The name of the shared library dependancy that this object resolves
-    :ivar list symbols:     A list of symbols provided by this object, sorted by address
+    :ivar list symbols:     Symbols indexed for address lookup, sorted by relative address
     :ivar gopclntab:        The Go runtime's function table, if this object has one, else None
     :ivar has_memory:       Whether this backend is backed by a Clemory or not. As it stands now, a backend should still
                             define `min_addr` and `max_addr` even if `has_memory` is False.
@@ -223,7 +224,6 @@ class Backend:
         self._md5: bytes | None = None
         self._sha256: bytes | None = None
 
-        self.mapped_base_symbolic = 0
         # These are set by cle, and should not be overriden manually
         self.mapped_base = self.linked_base = 0  # not to be set manually - used by CLE
 
@@ -325,7 +325,9 @@ class Backend:
     @property
     def mapped_address_bits(self) -> int:
         """Width of the flat address space CLE uses for this object's mappings."""
-        return self.arch.bits
+        # An outer object is a container, not one image in its child's address space. Its children share CLE's flat
+        # analysis namespace and may collectively need more room than a narrow child architecture can address.
+        return max(self.arch.memory_address_bits, 32) if self.is_outer else self.arch.memory_address_bits
 
     @property
     def loader(self) -> Loader:
@@ -554,6 +556,12 @@ class Backend:
         )
         return self.thread_registers().items()
 
+    def iter_symbols(self) -> Iterator[Symbol]:
+        """
+        Yield all symbols in address order, including metadata omitted from address lookup.
+        """
+        return iter(self.symbols)
+
     def get_symbol(self, name: str) -> Symbol | None:  # pylint: disable=no-self-use,unused-argument
         """
         Stub function. Implement to find the symbol with name `name`.
@@ -628,7 +636,7 @@ class Backend:
     def __setstate__(self, state):
         state["symbols"] = sortedcontainers.SortedKeyList(state["symbols"], key=self._get_symbol_relative_addr)
         self.__dict__.update(state)
-        for sym in self.symbols:
+        for sym in self.iter_symbols():
             sym.owner = self
 
     def __contains__(self, thing: int) -> bool:

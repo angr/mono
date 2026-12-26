@@ -10,6 +10,7 @@ from collections import OrderedDict
 
 import angr
 from angr import default_cc
+from angr.analyses import Decompiler
 from angr.sim_type import (
     PointerDisposition,
     SimStruct,
@@ -192,6 +193,27 @@ class TestDecompilerTypes(unittest.TestCase):
         assert dec.codegen is not None and dec.codegen.text is not None
         assert "caller(a0 + 1)" in dec.codegen.text
 
+    def test_a_struct_held_by_value_is_defined_before_its_holder(self):
+        # S holds an L by value, so C needs L defined first; the layout order alone puts S, the larger, first
+        bin_path = os.path.join(test_location, "x86_64", "decompiler", "struct_ref_first_member")
+        proj = angr.Project(bin_path, auto_load_libs=False)
+        cfg = proj.analyses.CFGFast(normalize=True)
+        proj.analyses.CompleteCallingConventions(recover_variables=False)
+        arch = proj.arch
+        link = SimStruct({"x": SimTypeLongLong()}, name="L")
+        struct = SimStruct(
+            {"a": link, "b": SimTypeLongLong(), "c": SimTypeLongLong(), "d": SimTypeLongLong()}, name="S"
+        ).with_arch(arch)
+        callee = proj.kb.functions["callee"]
+        callee.prototype = SimTypeFunction([SimTypePointer(struct)], SimTypeLongLong()).with_arch(arch)
+
+        dec = proj.analyses[Decompiler].prep(fail_fast=True)(proj.kb.functions["caller"], cfg=cfg.model)
+        assert dec.codegen is not None and dec.codegen.text is not None
+        print_decompilation_result(dec)
+        text = dec.codegen.text
+        assert re.search(r"^    L a;$", text, re.MULTILINE) is not None, text
+        assert re.findall(r"^typedef struct (\w+) \{", text, re.MULTILINE) == ["L", "S"], text
+
     def test_struct_first_member_accessed_around_call_stays_scalar(self):
         # reread() reads s.a back after callee(&s); loop() writes s.a before callee(&s) in a loop
         bin_path = os.path.join(test_location, "x86_64", "decompiler", "struct_ref_after_call")
@@ -276,6 +298,74 @@ class TestDecompilerTypes(unittest.TestCase):
         assert "struct Alpha *alpha;" in text
         assert "void* beta;" not in text
         assert "void* alpha;" not in text
+
+    def test_returned_local_keeps_a_scalar_return_type(self):
+        # get(key) passes a local to fill(unsigned int *, key) and returns it; type inference sizes the local by its
+        # 12-byte stack slot as unsigned int[3], and the returned value is one element of it. An array return type
+        # would go through a hidden pointer in rcx on Windows x64, and use() would show get(a1) instead of get(a0 + 5)
+        bin_path = os.path.join(test_location, "x86_64", "decompiler", "returned_out_param.dll")
+        proj = angr.Project(bin_path, auto_load_libs=False)
+        cfg = proj.analyses.CFGFast(normalize=True, data_references=True)
+        proj.analyses.CompleteCallingConventions(recover_variables=True, cfg=cfg.model)
+        get, use = proj.kb.functions["get"], proj.kb.functions["use"]
+        fill = proj.kb.functions[next(iter(proj.kb.functions.callgraph.successors(get.addr)))]
+
+        for func in (fill, get, use):
+            dec = proj.analyses.Decompiler(func, cfg=cfg.model)
+            assert dec.codegen is not None and dec.codegen.text is not None
+            print_decompilation_result(dec)
+
+        assert get.prototype is not None
+        returnty = get.prototype.returnty
+        assert returnty is not None and not isinstance(returnty, SimTypeArray), get.prototype
+        assert returnty.with_arch(proj.arch).size == 32, get.prototype
+        assert "get(a0 + 5)" in dec.codegen.text, dec.codegen.text
+
+        # get_wide(key) returns an 8-byte local that fill_bytes(unsigned char *, key) writes; the local is typed as
+        # an array of bytes filling its 16-byte slot, and one byte is not the returned value either
+        get_wide = proj.kb.functions["get_wide"]
+        for func in (proj.kb.functions["fill_bytes"], get_wide):
+            dec = proj.analyses.Decompiler(func, cfg=cfg.model)
+            assert dec.codegen is not None and dec.codegen.text is not None
+            print_decompilation_result(dec)
+        assert get_wide.prototype is not None
+        returnty = get_wide.prototype.returnty
+        assert returnty is not None and not isinstance(returnty, SimTypeArray), get_wide.prototype
+        assert returnty.with_arch(proj.arch).size == 64, get_wide.prototype
+
+    def test_call_result_sharing_a_stack_slot_type_is_scalar(self):
+        # task_spawn passes &pid to nxtask_spawn_exec, then returns either pid or the call result in r0.
+        # Decompile the callee first so the out parameter determines the stack slot's type.
+        bin_path = os.path.join(test_location, "armel", "nuttx_cortexm_stripped")
+        proj = angr.Project(bin_path, auto_load_libs=False)
+        cfg = proj.analyses.CFGFast(normalize=True, data_references=True)
+        proj.analyses.CompleteCallingConventions(recover_variables=True, cfg=cfg.model)
+        caller = proj.kb.functions[0x8002309]
+        for func in (proj.kb.functions[0x8002295], caller):
+            dec = proj.analyses.Decompiler(func, cfg=cfg.model)
+            assert dec.codegen is not None and dec.codegen.text is not None
+        print_decompilation_result(dec)
+
+        assert re.search(r"\bint \w+;\s+// r0\b", dec.codegen.text), dec.codegen.text
+        assert re.search(r"\bint \w+\[2\];\s+// \[bp-0xc\]", dec.codegen.text), dec.codegen.text
+        assert caller.prototype is not None
+        returnty = caller.prototype.returnty
+        assert isinstance(returnty, SimTypeInt) and returnty.with_arch(proj.arch).size == 32, caller.prototype
+
+    def test_register_read_from_stack_array_is_scalar(self):
+        # Decompiling the callee first types the stack slots passed to it as int[2]. The caller loads just one
+        # element into r14d at 0x40a3a0 and stores it in another slot at 0x40a4e4.
+        bin_path = os.path.join(test_location, "x86_64", "luac_gcc13.3.0_O2")
+        proj = angr.Project(bin_path, auto_load_libs=False)
+        cfg = proj.analyses.CFGFast(normalize=True, data_references=True)
+        proj.analyses.CompleteCallingConventions(recover_variables=True, cfg=cfg.model)
+        for addr in (0x40A0C0, 0x40A360):
+            dec = proj.analyses.Decompiler(proj.kb.functions[addr], cfg=cfg.model)
+            assert dec.codegen is not None and dec.codegen.text is not None
+        print_decompilation_result(dec)
+
+        assert re.search(r"\bint \w+;\s+// r14d\b", dec.codegen.text), dec.codegen.text
+        assert "*(int [2])" not in dec.codegen.text
 
 
 if __name__ == "__main__":

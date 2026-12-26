@@ -230,7 +230,8 @@ class DuplicationReverter(StructuringOptimizationPass):
                     all_preds.add(orig_pred)
 
         for orig_pred in all_preds:
-            last_stmt = orig_pred.statements[-1]
+            # a predecessor may have no statements, e.g., it failed to decode or all its statements were removed
+            last_stmt = orig_pred.statements[-1] if orig_pred.statements else None
             if isinstance(last_stmt, (Jump, ConditionalJump)):
                 target_addrs = []
                 if isinstance(last_stmt, Jump):
@@ -310,19 +311,9 @@ class DuplicationReverter(StructuringOptimizationPass):
                     self.write_graph = self.read_graph.copy()
                     return False
 
-                orig_pred_succ = orig_pred_succs[0]
-                new_succ = None
-                for merge, originals in ail_merge_graph.merge_blocks_to_originals.items():
-                    found = False
-                    for og in originals:
-                        if (og == orig_pred_succ) or (isinstance(og, AILBlockSplit) and og.original == orig_pred_succ):
-                            new_succ = merge
-                            found = True
-                            break
-
-                    if found:
-                        break
-
+                # enter the successor at the first of its splits, or the statements of its up split are skipped on
+                # this path
+                new_succ = ail_merge_graph.find_entry_by_original(orig_pred_succs[0])
                 if new_succ is None:
                     _l.debug("Unable to find the successor for block with no jump or condition!")
                     self.write_graph = self.read_graph.copy()
@@ -863,7 +854,8 @@ class DuplicationReverter(StructuringOptimizationPass):
         # we consider it a modified version of case2
         if graph:
             for pred in graph.predecessors(block):
-                last_stmt = pred.statements[-1]
+                # predecessors and successors come from the function graph and may have no statements
+                last_stmt = pred.statements[-1] if pred.statements else None
                 if isinstance(last_stmt, ConditionalJump):
                     gotos = self._goto_manager.gotos_in_block(pred)
                     # TODO: this is only valid for duplication reverter, but it should be better
@@ -875,7 +867,7 @@ class DuplicationReverter(StructuringOptimizationPass):
                             return True
 
             for succ in graph.successors(block):
-                last_stmt = succ.statements[-1]
+                last_stmt = succ.statements[-1] if succ.statements else None
                 if isinstance(last_stmt, ConditionalJump):
                     gotos = self._goto_manager.gotos_in_block(succ)
                     # TODO: this is only valid for duplication reverter, but it should be better
@@ -1073,8 +1065,20 @@ class DuplicationReverter(StructuringOptimizationPass):
                 if stmt_in_common:
                     break
 
+        if not stmt_in_common:
+            return False
+
         # must share a common dominator
-        return stmt_in_common and self.shared_common_conditional_dom((b0, b1), self.write_graph) is not None
+        graph = self.write_graph
+        assert graph is not None
+        dom = self.shared_common_conditional_dom((b0, b1), graph)
+        if dom is None:
+            return False
+
+        # The merged block is followed by the dominator's condition, which picks the successor of one block or the
+        # other. That is only right for alternatives: neither block may reach the other without passing the dominator.
+        graph_without_dom = nx.restricted_view(graph, [dom], [])
+        return not (nx.has_path(graph_without_dom, b0, b1) or nx.has_path(graph_without_dom, b1, b0))
 
     @staticmethod
     def _construct_goto_related_subgraph(base: Block, graph: nx.DiGraph, max_ancestors=5):
