@@ -65,6 +65,12 @@ all: x87_rounding_i386_O1.o
 x87_rounding_i386_O1.o: x87_rounding.c
 	$(CC) -O1 -m32 -mfpmath=387 -fno-pic -fno-omit-frame-pointer -c -o $@ $<
 
+OBJ_BINS += narrow_product_amd64.o
+all: narrow_product_amd64.o
+
+narrow_product_amd64.o: narrow_product.c
+	$(CC) -O2 -c -o $@ $<
+
 # float arithmetic narrowed inside double expressions: a branch condition, a constant added, an int divisor
 x87_narrow_cond_i386_O1.o: x87_narrow_cond.c
 	$(CC) -O1 -m32 -mfpmath=387 -fno-pic -c -o $@ $<
@@ -271,3 +277,10 @@ all: float128_arg_amd64.o
 
 float128_arg_amd64.o: float128_arg.cpp
 	g++ -O1 -fno-inline -fno-omit-frame-pointer -fcf-protection=none -c -o $@ $<
+
+# a double tested for equality with 0.0 and 1.0 and then against range bounds in an if-chain, ARM hard-float
+OBJ_BINS += fcmp_chain_armhf.o
+all: fcmp_chain_armhf.o
+
+fcmp_chain_armhf.o: fcmp_chain.c
+	clang --target=armv7a-linux-gnueabihf -mfloat-abi=hard -mfpu=vfpv3-d16 -O1 -ffreestanding -fno-asynchronous-unwind-tables -c -o $@ $<

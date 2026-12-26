@@ -43,6 +43,7 @@ const SP_MASKS: [u128; 8] = [
 pub struct FactCollectorConfig {
     target: Option<LiftTarget>,
     is_arm: bool,
+    is_aarch64: bool,
     bits: u32,
     bytes: u32,
     sp_offset: i64,
@@ -103,6 +104,7 @@ impl FactCollectorConfig {
         Ok(Self {
             target,
             is_arm: name.starts_with("ARM"),
+            is_aarch64: name == "AARCH64",
             bits: arch.getattr("bits")?.extract()?,
             bytes: arch.getattr("bytes")?.extract()?,
             sp_offset: arch.getattr("sp_offset")?.extract()?,
@@ -142,6 +144,7 @@ struct Callee {
     ret_kind: RetKind,
     proto_guessed: bool,
     is_security_check_cookie: bool,
+    clobbers: Option<Vec<(i64, u32)>>,
 }
 
 impl Callee {
@@ -172,6 +175,17 @@ const QUERY_INFO: u8 = 0;
 const QUERY_ARGS: u8 = 1;
 const QUERY_RET_BITS: u8 = 2;
 const QUERY_RET_BITS_DEREF: u8 = 3;
+
+type RawCalleeInfo = (
+    bool,
+    bool,
+    bool,
+    bool,
+    u8,
+    bool,
+    bool,
+    Option<Vec<(i64, u32)>>,
+);
 
 #[derive(Default)]
 struct RetvalFacts {
@@ -424,15 +438,16 @@ impl FactCollectorCore {
         let callee = if r.is_none() {
             None
         } else {
-            let (has_cc, proto_trusted, is_syscall, never_returns, ret_kind, proto_guessed, cookie): (
-                bool,
-                bool,
-                bool,
-                bool,
-                u8,
-                bool,
-                bool,
-            ) = r.extract()?;
+            let (
+                has_cc,
+                proto_trusted,
+                is_syscall,
+                never_returns,
+                ret_kind,
+                proto_guessed,
+                cookie,
+                clobbers,
+            ): RawCalleeInfo = r.extract()?;
             Some(Arc::new(Callee {
                 has_cc,
                 proto_trusted,
@@ -447,6 +462,7 @@ impl FactCollectorCore {
                 },
                 proto_guessed,
                 is_security_check_cookie: cookie,
+                clobbers,
             }))
         };
         self.callees.insert(addr, callee.clone());
@@ -519,6 +535,7 @@ impl FactCollectorCore {
         let Some(args) = self.callee_args(py, addr)? else {
             return Ok(());
         };
+        let config = self.config.get();
         let mut vals = Vec::new();
         for footprint in &args.arg_locs {
             let mut val: Fact = None;
@@ -529,6 +546,17 @@ impl FactCollectorCore {
                         reg_offset,
                         size,
                     } => {
+                        // A w register read inferred from a callee's 32-bit argument alone is
+                        // evidence of forwarding only up to the first call that can clobber it.
+                        // Keep tracking values explicitly saved and passed on by the caller.
+                        if state.after_call
+                            && config.is_aarch64
+                            && *size == 4
+                            && !config.fp_arg_reg_offsets.contains(base_offset)
+                            && !state.reg_writes.contains(base_offset)
+                        {
+                            continue;
+                        }
                         state.register_read(base_offset + reg_offset, *size);
                         if self.track_arg_passthru {
                             val = state
@@ -645,10 +673,14 @@ impl FactCollectorCore {
                 }
                 if !known
                     && !func.is_syscall
-                    && let Some(clobbers) = &config.default_cc_clobbers
+                    && let Some(clobbers) = func
+                        .clobbers
+                        .as_deref()
+                        .or(config.default_cc_clobbers.as_deref())
                 {
                     Self::clobber(&mut state, clobbers);
                 }
+                state.after_call |= !func.is_syscall;
                 // the callee has read its arguments, which may include the return register
                 state.settle_call_ret(config.ret_offset, config.bytes);
                 match retnode {
