@@ -9,7 +9,7 @@ import networkx as nx
 
 from angr import ailment, claripy
 from angr.ailment.block import Block
-from angr.ailment.expression import Const, Convert, Expression, Register, VirtualVariable
+from angr.ailment.expression import Const, Convert, Expression, Phi, Register, VirtualVariable
 from angr.ailment.statement import Assignment, ConditionalJump, Jump, Label, Return
 from angr.analyses.decompiler.block_io_finder import BlockIOFinder
 from angr.analyses.decompiler.block_similarity import index_of_similar_stmts, is_similar, longest_ail_subseq
@@ -230,7 +230,8 @@ class DuplicationReverter(StructuringOptimizationPass):
                     all_preds.add(orig_pred)
 
         for orig_pred in all_preds:
-            last_stmt = orig_pred.statements[-1]
+            # a predecessor may have no statements, e.g., it failed to decode or all its statements were removed
+            last_stmt = orig_pred.statements[-1] if orig_pred.statements else None
             if isinstance(last_stmt, (Jump, ConditionalJump)):
                 target_addrs = []
                 if isinstance(last_stmt, Jump):
@@ -241,6 +242,15 @@ class DuplicationReverter(StructuringOptimizationPass):
 
                     target_addrs = [last_stmt.target.value] if isinstance(last_stmt.target, Const) else []
                 elif isinstance(last_stmt, ConditionalJump):
+                    if not isinstance(last_stmt.true_target, Const) or not isinstance(last_stmt.false_target, Const):
+                        _l.debug(
+                            "Candidate %s is a child of a conditional jump without two constant targets, "
+                            "which is not supported",
+                            candidate,
+                        )
+                        self.write_graph = self.read_graph.copy()
+                        return False
+
                     target_addrs = [last_stmt.true_target.value, last_stmt.false_target.value]
 
                 replacement_map = {}
@@ -256,43 +266,28 @@ class DuplicationReverter(StructuringOptimizationPass):
                     if not target_candidates:
                         continue
 
-                    new_target = None
                     curr_succs = list(self.write_graph.successors(orig_pred))
+                    entry = self._piece_to_enter(ail_merge_graph, target_candidates, target_addr)
+                    if (
+                        entry is not None
+                        and entry in curr_succs
+                        and len(set(target_addrs)) == 2
+                        and not self._holds_only_phis_labels_and_jumps(entry)
+                    ):
+                        # the other branch of this predecessor, which goes to a different original block, already
+                        # enters this merged block. wiring this branch to a later piece would skip its statements.
+                        # a block of only phi assignments, labels and jumps keeps the old wiring, which skips it: the
+                        # copies its phi assignments stand for are then missing on this branch's path
+                        _l.debug("Both branches of a predecessor of candidate %s enter one merged block", candidate)
+                        self.write_graph = self.read_graph.copy()
+                        return False
+
                     target_candidates = [t for t in target_candidates if t not in curr_succs]
-                    for target_can in target_candidates:
-                        if target_can.addr == target_addr:
-                            new_target = target_can
-                            break
-
+                    new_target = self._piece_to_enter(ail_merge_graph, target_candidates, target_addr)
                     if new_target is None:
-                        for target_can in target_candidates:
-                            found = False
-                            for orig in ail_merge_graph.merge_blocks_to_originals[target_can]:
-                                if isinstance(orig, Block):
-                                    new_target = target_can
-                                    found = True
-                                    break
-
-                            if found:
-                                break
-
-                    if new_target is None:
-                        for split_type in ["up_split", "match_split", "down_split"]:
-                            found = False
-
-                            for target_can in target_candidates:
-                                if ail_merge_graph.merged_is_split_type(target_can, split_type):
-                                    new_target = target_can
-                                    found = True
-                                    break
-
-                            if found:
-                                break
-
-                        if new_target is None:
-                            _l.debug("Unable to correct a predecessor, this is a bug!")
-                            self.write_graph = self.read_graph.copy()
-                            return False
+                        _l.debug("Unable to correct a predecessor, this is a bug!")
+                        self.write_graph = self.read_graph.copy()
+                        return False
 
                     replacement_map[target_addr] = new_target.addr
                     self.write_graph.add_edge(orig_pred, new_target)
@@ -310,19 +305,9 @@ class DuplicationReverter(StructuringOptimizationPass):
                     self.write_graph = self.read_graph.copy()
                     return False
 
-                orig_pred_succ = orig_pred_succs[0]
-                new_succ = None
-                for merge, originals in ail_merge_graph.merge_blocks_to_originals.items():
-                    found = False
-                    for og in originals:
-                        if (og == orig_pred_succ) or (isinstance(og, AILBlockSplit) and og.original == orig_pred_succ):
-                            new_succ = merge
-                            found = True
-                            break
-
-                    if found:
-                        break
-
+                # enter the successor at the first of its splits, or the statements of its up split are skipped on
+                # this path
+                new_succ = ail_merge_graph.find_entry_by_original(orig_pred_succs[0])
                 if new_succ is None:
                     _l.debug("Unable to find the successor for block with no jump or condition!")
                     self.write_graph = self.read_graph.copy()
@@ -403,6 +388,33 @@ class DuplicationReverter(StructuringOptimizationPass):
 
         return new_graph
 
+    @staticmethod
+    def _piece_to_enter(ail_merge_graph: AILMergeGraph, target_candidates: list[Block], target_addr: int):
+        # the merged block a jump to the original block at target_addr now enters, from the candidates
+        # that hold a piece of it
+        for target_can in target_candidates:
+            if target_can.addr == target_addr:
+                return target_can
+
+        for target_can in target_candidates:
+            for orig in ail_merge_graph.merge_blocks_to_originals[target_can]:
+                if isinstance(orig, Block):
+                    return target_can
+
+        for split_type in ["up_split", "match_split", "down_split"]:
+            for target_can in target_candidates:
+                if ail_merge_graph.merged_is_split_type(target_can, split_type):
+                    return target_can
+
+        return None
+
+    @staticmethod
+    def _holds_only_phis_labels_and_jumps(block: Block) -> bool:
+        return all(
+            isinstance(stmt, (Label, Jump)) or (isinstance(stmt, Assignment) and isinstance(stmt.src, Phi))
+            for stmt in block.statements
+        )
+
     def _correct_all_broken_jumps(self, graph):
         new_graph = nx.DiGraph()
         new_nodes = {}
@@ -413,7 +425,8 @@ class DuplicationReverter(StructuringOptimizationPass):
                 last_stmt = node.statements[-1] if node.statements else None
                 successor = next(iter(graph.successors(node)))
                 if isinstance(last_stmt, Jump):
-                    if last_stmt.target.value != successor.addr:
+                    # a computed target names no block, so there is nothing to compare or correct
+                    if isinstance(last_stmt.target, Const) and last_stmt.target.value != successor.addr:
                         new_last_stmt = deepcopy_ail_anyjump(last_stmt, idx=last_stmt.idx).copy_with(
                             target=Const(self.manager.next_atom(), successor.addr, self.project.arch.bits)
                         )
@@ -434,7 +447,11 @@ class DuplicationReverter(StructuringOptimizationPass):
 
             elif graph.out_degree(node) == 2:
                 last_stmt = node.statements[-1] if node.statements else None
-                if isinstance(last_stmt, ConditionalJump):
+                if (
+                    isinstance(last_stmt, ConditionalJump)
+                    and isinstance(last_stmt.true_target, Const)
+                    and isinstance(last_stmt.false_target, Const)
+                ):
                     real_successor_addrs = [_n.addr for _n in graph.successors(node)]
                     addr_map = {}
                     unmapped_addrs = []
@@ -863,7 +880,8 @@ class DuplicationReverter(StructuringOptimizationPass):
         # we consider it a modified version of case2
         if graph:
             for pred in graph.predecessors(block):
-                last_stmt = pred.statements[-1]
+                # predecessors and successors come from the function graph and may have no statements
+                last_stmt = pred.statements[-1] if pred.statements else None
                 if isinstance(last_stmt, ConditionalJump):
                     gotos = self._goto_manager.gotos_in_block(pred)
                     # TODO: this is only valid for duplication reverter, but it should be better
@@ -875,7 +893,7 @@ class DuplicationReverter(StructuringOptimizationPass):
                             return True
 
             for succ in graph.successors(block):
-                last_stmt = succ.statements[-1]
+                last_stmt = succ.statements[-1] if succ.statements else None
                 if isinstance(last_stmt, ConditionalJump):
                     gotos = self._goto_manager.gotos_in_block(succ)
                     # TODO: this is only valid for duplication reverter, but it should be better
@@ -1073,8 +1091,20 @@ class DuplicationReverter(StructuringOptimizationPass):
                 if stmt_in_common:
                     break
 
+        if not stmt_in_common:
+            return False
+
         # must share a common dominator
-        return stmt_in_common and self.shared_common_conditional_dom((b0, b1), self.write_graph) is not None
+        graph = self.write_graph
+        assert graph is not None
+        dom = self.shared_common_conditional_dom((b0, b1), graph)
+        if dom is None:
+            return False
+
+        # The merged block is followed by the dominator's condition, which picks the successor of one block or the
+        # other. That is only right for alternatives: neither block may reach the other without passing the dominator.
+        graph_without_dom = nx.restricted_view(graph, [dom], [])
+        return not (nx.has_path(graph_without_dom, b0, b1) or nx.has_path(graph_without_dom, b1, b0))
 
     @staticmethod
     def _construct_goto_related_subgraph(base: Block, graph: nx.DiGraph, max_ancestors=5):

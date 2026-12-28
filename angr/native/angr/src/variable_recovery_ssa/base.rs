@@ -169,10 +169,8 @@ impl<'py> Engine<'py> {
         Ok(())
     }
 
-    fn is_special_register(&self, offset: i64, with_lr: bool) -> bool {
-        Some(offset) == self.cfg.ip_offset
-            || Some(offset) == self.cfg.sp_offset
-            || (with_lr && Some(offset) == self.cfg.lr_offset)
+    fn is_special_register(&self, offset: i64) -> bool {
+        Some(offset) == self.cfg.ip_offset || Some(offset) == self.cfg.sp_offset
     }
 
     /// Assign a value to a register.
@@ -184,7 +182,7 @@ impl<'py> Engine<'py> {
         dst: Option<Atom<'_>>,
         create_variable: bool,
     ) -> PyResult<()> {
-        if self.is_special_register(offset, true) || !create_variable {
+        if self.is_special_register(offset) || !create_variable {
             self.register_store(offset, richr.data.clone());
             return Ok(());
         }
@@ -265,9 +263,7 @@ impl<'py> Engine<'py> {
     ) -> PyResult<Option<VarId>> {
         let vvar_id = vvar_id.unwrap_or(vvar.varid);
 
-        if (vvar.was_reg() && self.is_special_register(vvar.reg_offset()?, true))
-            || !create_variable
-        {
+        if (vvar.was_reg() && self.is_special_register(vvar.reg_offset()?)) || !create_variable {
             self.vvar_region.insert(vvar_id, richr.data.clone());
             return Ok(None);
         }
@@ -519,14 +515,12 @@ impl<'py> Engine<'py> {
 
         if !addr.symbolic() {
             let a = self.concrete_addr(addr)?;
-            self.store_to_global(a, data, size, atom, None, None)?;
-            stored = true;
+            stored = self.store_to_global(a, data, size, atom, None, None)?;
         } else if Self::addr_has_concrete_base(addr)
             && let Some((base, offset, elem_size)) = self.parse_offsetted_addr(addr)?
+            && let Some(a) = self.concrete_u64(&base)?
         {
-            let a = self.concrete_addr(&base)?;
-            self.store_to_global(a, data, size, atom, Some(offset), Some(elem_size))?;
-            stored = true;
+            stored = self.store_to_global(a, data, size, atom, Some(offset), Some(elem_size))?;
         } else if self.is_stack_address(addr)
             && let Some(stack_offset) = self.stack_offset(addr)
         {
@@ -666,7 +660,7 @@ impl<'py> Engine<'py> {
             .unwrap_or(0))
     }
 
-    /// Store a value to a global address.
+    /// Return false if an indexed store cannot be attributed to a global.
     fn store_to_global(
         &mut self,
         addr: u64,
@@ -675,7 +669,7 @@ impl<'py> Engine<'py> {
         stmt: Option<Atom<'_>>,
         offset: Option<Val>,
         elem_size: Option<BigUint>,
-    ) -> PyResult<()> {
+    ) -> PyResult<bool> {
         let mut existing = self.g_find_entries(stmt)?;
         let (mut offset, mut elem_size) = (offset, elem_size);
 
@@ -698,6 +692,10 @@ impl<'py> Engine<'py> {
         let variable = match existing.first() {
             Some((v, _, _)) => *v,
             None => {
+                // The constant in a scaled address may be a field offset into an unknown object.
+                if abs_addr.is_none() && !self.object_containing(addr)? {
+                    return Ok(false);
+                }
                 let v = self.new_global_var(addr, size, true)?;
                 let pair = self.offset_pair(&offset, &elem_size)?;
                 existing.push((v, pair, None));
@@ -761,7 +759,7 @@ impl<'py> Engine<'py> {
                 self.sub(dtv, store_tv);
             }
         }
-        Ok(())
+        Ok(true)
     }
 
     /// The base type variable and the offset of a pointer type.
@@ -996,7 +994,7 @@ impl<'py> Engine<'py> {
             values = Some(first);
         }
 
-        if self.is_special_register(offset, false) {
+        if self.is_special_register(offset) {
             let v = match values {
                 Some(v) => v,
                 None => self.top(bits)?,
@@ -1075,7 +1073,7 @@ impl<'py> Engine<'py> {
                 Some(vvar_id),
             );
         }
-        if vvar.was_reg() && self.is_special_register(vvar.reg_offset()?, false) {
+        if vvar.was_reg() && self.is_special_register(vvar.reg_offset()?) {
             let v = match stored {
                 Some(v) => v,
                 None => self.top(vvar.size() as u32)?,

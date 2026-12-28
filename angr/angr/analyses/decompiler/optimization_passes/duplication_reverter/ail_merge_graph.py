@@ -60,6 +60,14 @@ class AILBlockSplit:
         if split_len == len(block.statements):
             return None, block, None
 
+        # The pieces get their edges from their last statement and from the original block's successors, so a
+        # conditional jump before the end of the block must stay in the last piece: at the end of an earlier piece it
+        # would give that piece every successor of the block, and inside one it would be an exit with no edge.
+        last_piece_start = split_idx + split_len if split_idx + split_len < len(block.statements) else split_idx
+        for stmt in block.statements[:last_piece_start]:
+            if isinstance(stmt, ConditionalJump):
+                raise SAILRSemanticError(f"Cannot split {block} before its conditional jump {stmt}")
+
         up_split = ail_block_from_stmts(block.statements[:split_idx], block_addr=block.addr)
         match_split = ail_block_from_stmts(
             block.statements[split_idx : split_idx + split_len], block_addr=None if up_split else block.addr
@@ -395,6 +403,29 @@ class AILMergeGraph:
                 return True
 
         return False
+
+    def find_entry_by_original(self, block: Block) -> Block | None:
+        """
+        Find the merge block where an original block now begins, so that a predecessor entering there runs all of it:
+        its up split if it has one, else the merge block that holds it whole, else its match split, else its down
+        split. Entering at a later split skips the statements of the earlier ones.
+        """
+        entry, entry_rank = None, None
+        for merge_block, originals in self.merge_blocks_to_originals.items():
+            for og in originals:
+                if isinstance(og, AILBlockSplit):
+                    if og.original != block:
+                        continue
+                    rank = 0 if merge_block is og.up_split else 3 if merge_block is og.down_split else 2
+                elif og == block:
+                    rank = 1
+                else:
+                    continue
+
+                if entry_rank is None or rank < entry_rank:
+                    entry, entry_rank = merge_block, rank
+
+        return entry
 
     #
     # Private Functions

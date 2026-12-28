@@ -24,7 +24,6 @@ from .sim_type import (
     SimType,
     SimTypeArray,
     SimTypeBitfield,
-    SimTypeBool,
     SimTypeBottom,
     SimTypeChar,
     SimTypeDouble,
@@ -155,7 +154,8 @@ def refine_locs_with_struct_type(
     treat_bot_as_int=True,
     treat_unsupported_as_int=True,
 ):
-    # CONTRACT FOR USING THIS METHOD: locs must be a list of locs which are all wordsize
+    # CONTRACT FOR USING THIS METHOD: locs must be a list of locs which are all wordsize, in address order: the
+    # first one holds the bytes of arg_type that start at offset 0
     # ADDITIONAL NUANCE: this will not respect the need for big-endian integers to be stored at the end of words.
     # that's why this is named with_struct_type, because it will blindly trust the offsets given to it.
     try:
@@ -163,7 +163,20 @@ def refine_locs_with_struct_type(
     except _LayoutOverflow:
         # the fields of arg_type (a struct whose declared size disagrees with its field layout, or a type wider
         # than the words the convention reserved) run past locs; the unrefined locations are still right
-        return locs[0] if len(locs) == 1 else SimComboArg(list(locs))
+        if len(locs) == 1:
+            return locs[0]
+        return SimComboArg(_least_significant_first(arch, list(locs)))
+
+
+def _least_significant_first(arch: archinfo.Arch, pieces: list) -> list:
+    """Order the pieces of one value, given in address order, the way SimComboArg takes them.
+
+    SimComboArg takes its locations least-significant first. On a big-endian target the most significant
+    bytes are at the lowest address, which is where the first piece is, so the order is reversed. A
+    floating-point value is no different: a double that big-endian MIPS or ARM passes in two integer
+    registers has its high word in the lower-numbered one, as a long long does.
+    """
+    return pieces[::-1] if arch.memory_endness == archinfo.Endness.BE else pieces
 
 
 def _refine_locs_with_struct_type(
@@ -174,6 +187,9 @@ def _refine_locs_with_struct_type(
     treat_bot_as_int: bool,
     treat_unsupported_as_int: bool,
 ):
+    while isinstance(arg_type, TypeRef):
+        arg_type = arg_type.type
+
     if treat_bot_as_int and isinstance(arg_type, SimTypeBottom):
         arg_type = SimTypeInt(label=arg_type.label).with_arch(arch)
 
@@ -205,12 +221,15 @@ def _refine_locs_with_struct_type(
             # consecutive words of one register, such as an SSEUP eightbyte after its SSE eightbyte, are one location
             piece = SimRegArg(pieces[0].reg_name, seen_bytes, pieces[0].reg_offset)
         else:
-            piece = SimComboArg(pieces)
+            # pieces are in address order
+            piece = SimComboArg(_least_significant_first(arch, pieces))
         if isinstance(arg_type, SimTypeFloat):
             piece.is_fp = True
         return piece
     if isinstance(arg_type, SimTypeFixedSizeArray):
-        assert arg_type.elem_type.size is not None and arg_type.length is not None
+        if arg_type.elem_type.size is None or arg_type.length is None:
+            # an array with no length, such as a flexible array member, or of elements with no size has no layout
+            raise AngrTypeError(f"I don't know how to lay out a {arg_type}: it has no length or its elements no size")
         # TODO explicit stride
         locs_list = [
             _refine_locs_with_struct_type(
@@ -227,12 +246,17 @@ def _refine_locs_with_struct_type(
     # An opaque class has a size and no members: nothing to lay out field by field, so leave it to the
     # integer case below, which is how SimCCSystemVAMD64._classify already classifies it.
     if isinstance(arg_type, SimStruct) and (arg_type.fields or not arg_type.size):
-        locs_dict = {
-            field: _refine_locs_with_struct_type(
-                arch, locs, field_ty, offset + arg_type.offsets[field], treat_bot_as_int, treat_unsupported_as_int
+        offsets = arg_type.offsets
+        locs_dict = {}
+        for field, field_ty in arg_type.fields.items():
+            if field not in offsets:
+                # SimStruct.offsets leaves out a member with no size (SimTypeBottom, an unresolved SimTypeRef).
+                # Checked member by member, so a member before it that runs past locs still ends in the
+                # fallback of refine_locs_with_struct_type.
+                raise AngrTypeError(f"I don't know how to lay out a {arg_type}: no size for {field}")
+            locs_dict[field] = _refine_locs_with_struct_type(
+                arch, locs, field_ty, offset + offsets[field], treat_bot_as_int, treat_unsupported_as_int
             )
-            for field, field_ty in arg_type.fields.items()
-        }
         return SimStructArg(arg_type, locs_dict)
     if isinstance(arg_type, SimUnion):
         # Treat a SimUnion as functionality equivalent to its longest member
@@ -840,7 +864,7 @@ class SimCC:
 
     ArgSession = ArgSession  # import this from global scope so SimCC subclasses can subclass it if they like
 
-    def arg_session(self, ret_ty: SimType | None) -> ArgSession:
+    def arg_session(self, ret_ty: SimType | None, *, variadic: bool = False) -> ArgSession:
         """
         Return an arg session.
 
@@ -849,7 +873,8 @@ class SimCC:
         slots, and an infinite number of generic slots, and when an argument of a given type is requested, the most
         slot available is used. If you need different behavior, subclass ArgSession.
 
-        You need to provide the return type of the function in order to kick off an arg layout session.
+        You need to provide the return type of the function in order to kick off an arg layout session. Calling
+        conventions which distinguish variadic functions may also use the variadic flag.
         """
         session = self.ArgSession(self)
         if ret_ty is not None and self.return_in_implicit_outparam(ret_ty):
@@ -929,7 +954,8 @@ class SimCC:
         ty_size = ty.size if ty.size is not None else self.RETURN_VAL.size * self.arch.byte_width
         if ty_size > self.RETURN_VAL.size * self.arch.byte_width:
             assert self.OVERFLOW_RETURN_VAL is not None
-            return SimComboArg([self.RETURN_VAL, self.OVERFLOW_RETURN_VAL])
+            # the two registers hold the value's words in address order, as an argument's do
+            return SimComboArg(_least_significant_first(self.arch, [self.RETURN_VAL, self.OVERFLOW_RETURN_VAL]))
         return self.RETURN_VAL.refine(size=ty_size // self.arch.byte_width, arch=self.arch, is_fp=False)
 
     @property
@@ -1034,7 +1060,7 @@ class SimCC:
     def arg_locs(self, prototype) -> list[SimFunctionArgument]:
         if prototype._arch is None:
             prototype = prototype.with_arch(self.arch)
-        session = self.arg_session(prototype.returnty)
+        session = self.arg_session(prototype.returnty, variadic=prototype.variadic)
         x87_locs = self.x87_arg_locs(prototype)
         return x87_locs + [self.next_arg(session, arg_ty) for arg_ty in prototype.args[len(x87_locs) :]]
 
@@ -1192,7 +1218,7 @@ class SimCC:
 
         if state.arch.sp_offset is not None and prototype is not None:
             if force_callee_cleanup or self.CALLEE_CLEANUP:
-                session = self.arg_session(prototype.returnty)
+                session = self.arg_session(prototype.returnty, variadic=prototype.variadic)
                 if self.return_in_implicit_outparam(prototype.returnty):
                     extra = [cast(SimReferenceArgument, self.return_val(prototype.returnty)).ptr_loc]
                 else:
@@ -1623,7 +1649,7 @@ class SimCCMicrosoftThiscall(SimCCCdecl):
     def arg_locs(self, prototype) -> list[SimFunctionArgument]:
         if prototype._arch is None:
             prototype = prototype.with_arch(self.arch)
-        session = self.arg_session(prototype.returnty)
+        session = self.arg_session(prototype.returnty, variadic=prototype.variadic)
         if not prototype.args:
             return []
         return [SimRegArg("ecx", self.arch.bytes)] + [self.next_arg(session, arg_ty) for arg_ty in prototype.args[1:]]  # type: ignore
@@ -1812,12 +1838,23 @@ class SimCCMicrosoftAMD64(SimCC):
                 chosen = SimTypePointer(SimTypeBottom()).with_arch(self.arch)
             return self.return_val(chosen, perspective_returned=perspective_returned)
 
-        if not isinstance(ty, SimStruct):
+        # An array is an aggregate too, and it goes where a struct of its size goes: into RAX below
+        # the threshold, through the hidden out-parameter above it. return_in_implicit_outparam
+        # answers on ty.size alone, so it already agrees with this for an array.
+        #
+        # An array whose size is not a positive number of bits has no layout to give, and the base
+        # class's refusal is the right answer for it. Testing the size covers all three ways of
+        # getting there at once, because SimTypeArray.size is 0 for a length-less array and
+        # propagates through nesting: no length, no element size, or an unsized array inside one.
+        sized_array = isinstance(ty, SimTypeArray) and bool(ty.size)
+        if not isinstance(ty, SimStruct) and not sized_array:
             return super().return_val(ty, perspective_returned)
 
-        if ty.size > self.STRUCT_RETURN_THRESHOLD:
+        size = ty.size
+        assert size is not None
+        if size > self.STRUCT_RETURN_THRESHOLD:
             # TODO this code is duplicated a ton of places. how should it be a function?
-            byte_size = ty.size // self.arch.byte_width
+            byte_size = size // self.arch.byte_width
             referenced_locs = [SimStackArg(offset, self.arch.bytes) for offset in range(0, byte_size, self.arch.bytes)]
             referenced_loc = refine_locs_with_struct_type(self.arch, referenced_locs, ty)
             if perspective_returned:
@@ -2137,6 +2174,9 @@ class SimCCSystemVAMD64(SimCC):
         return refine_locs_with_struct_type(self.arch, mapped_classes, arg_type)
 
     def return_val(self, ty: SimType | None, perspective_returned=False):
+        # a named type is returned the way the type it names is, as next_arg passes it
+        if isinstance(ty, TypeRef):
+            ty = ty.type
         if ty is None:
             return None
         if ty._arch is None:
@@ -2230,6 +2270,9 @@ class SimCCSystemVAMD64(SimCC):
         return ["INTEGER"]
 
     def _flatten(self, ty) -> dict[int, list[SimType]] | None:
+        if isinstance(ty, TypeRef):
+            # a struct field, array element or union member can be a named type; flatten the type it names
+            return self._flatten(ty.type)
         result: dict[int, list[SimType]] = defaultdict(list)
         if isinstance(ty, SimStruct):
             if ty.packed:
@@ -2326,6 +2369,8 @@ class SimCCGoAMD64(SimCC):
         Flatten `ty` into one "INTEGER"/"SSE" class per scalar leaf, in Go's register assignment
         order. Returns None if the type can never be register-assigned and must go on the stack.
         """
+        if isinstance(ty, TypeRef):
+            return self._go_classify(ty.type)
         if isinstance(ty, SimTypeBottom):
             return ["INTEGER"]
         if isinstance(ty, SimTypeFloat):
@@ -2359,6 +2404,8 @@ class SimCCGoAMD64(SimCC):
         """
         Consume one location per scalar leaf of `ty`, in the same order as :meth:`_go_classify`.
         """
+        if isinstance(ty, TypeRef):
+            return self._go_build(ty.type, locs)
         if isinstance(ty, SimStruct):
             return SimStructArg(ty, {f: self._go_build(fty, locs) for f, fty in ty.fields.items()})
         if isinstance(ty, SimTypeFixedSizeArray):
@@ -2733,16 +2780,15 @@ class SimCCARM(SimCC):
             chunksize = self.arch.bytes
         # treat BOT as INTEGER
         nchunks = 1 if isinstance(ty, SimTypeBottom) else (ty.size // self.arch.byte_width + chunksize - 1) // chunksize
-        if isinstance(
-            ty, (SimTypeInt, SimTypeChar, SimTypeBool, SimTypePointer, SimTypeNum, SimTypeBottom, SimTypeReference)
-        ):
-            return ["INTEGER"] * nchunks
+        # SimTypeFloat is a SimTypeReg, so it is checked first
         if isinstance(ty, (SimTypeFloat,)):
             if ty.size == 64:
                 return ["DOUBLEP"]
             if ty.size == 32:
                 return ["SINGLEP"]
             return ["NO_CLASS"]
+        if isinstance(ty, (SimTypeReg, SimTypeNum, SimTypeBottom, SimTypeEnum, SimTypeBitfield)):
+            return ["INTEGER"] * nchunks
         if isinstance(ty, (SimStruct, SimTypeFixedSizeArray, SimUnion)):
             flattened = self._flatten(ty)
             if flattened is None:
@@ -2781,6 +2827,9 @@ class SimCCARM(SimCC):
         return "SSE"
 
     def _flatten(self, ty) -> dict[int, list[SimType]] | None:
+        if isinstance(ty, TypeRef):
+            # a struct field, array element or union member can be a named type; flatten the type it names
+            return self._flatten(ty.type)
         result: dict[int, list[SimType]] = defaultdict(list)
         if isinstance(ty, SimStruct):
             if ty.packed:
@@ -2817,6 +2866,40 @@ class SimCCARM(SimCC):
         return result
 
 
+class SimCCARMHFArgSession(ArgSession):
+    __slots__ = ("variadic", "vfp_free")
+
+    def __init__(self, cc):
+        super().__init__(cc)
+        self.variadic = False
+        self.vfp_free = (1 << len(cc.FP_ARG_REGS)) - 1
+
+    def getstate(self):  # type: ignore[reportIncompatibleMethodOverride]
+        return (*super().getstate(), self.vfp_free)
+
+    def setstate(self, state):
+        super().setstate(state[:3])
+        self.vfp_free = state[3]
+
+    def allocate_vfp(self, slots):
+        # A double needs an even-aligned pair, but an odd slot skipped for it remains available to a later float.
+        for start in range(len(self.cc.FP_ARG_REGS) - slots + 1):
+            if start % slots != 0:
+                continue
+            mask = ((1 << slots) - 1) << start
+            if self.vfp_free & mask == mask:
+                self.vfp_free &= ~mask
+                return [
+                    SimRegArg(self.cc.FP_ARG_REGS[index], self.cc.arg_slot_size)
+                    for index in range(start, start + slots)
+                ]
+        raise StopIteration
+
+    def exhaust_vfp_argument_registers(self):
+        self.vfp_free = 0
+        self.fp_iter.setstate(len(self.cc.FP_ARG_REGS))
+
+
 class SimCCARMHF(SimCCARM):
     ARG_REGS = ["r0", "r1", "r2", "r3"]
     FP_ARG_REGS = [f"s{i}" for i in range(16)]  # regular arg regs are used as fp arg regs
@@ -2827,8 +2910,18 @@ class SimCCARMHF(SimCCARM):
     OVERFLOW_RETURN_VAL = SimRegArg("r1", 4)
     ARCH = archinfo.ArchARMHF
     EXTRA_ARCHES = (archinfo.ArchARMCortexM,)
+    ArgSession = SimCCARMHFArgSession
 
-    def next_arg(self, session: ArgSession, arg_type):
+    def arg_session(self, ret_ty: SimType | None, *, variadic: bool = False) -> ArgSession:
+        session = super().arg_session(ret_ty, variadic=variadic)
+        assert isinstance(session, SimCCARMHFArgSession)
+        session.variadic = variadic
+        return session
+
+    def next_arg(self, session: ArgSession, arg_type: SimType) -> SimFunctionArgument:
+        assert isinstance(session, SimCCARMHFArgSession)
+        if session.variadic:
+            return super().next_arg(session, arg_type)
         if isinstance(arg_type, TypeRef):
             arg_type = arg_type.type
         if isinstance(arg_type, (SimTypeArray, SimTypeFixedSizeArray)):  # hack
@@ -2839,19 +2932,7 @@ class SimCCARMHF(SimCCARM):
             mapped_classes = []
             for cls in classification:
                 if cls == "DOUBLEP":
-                    if session.getstate()[1] % 2 == 1:  # doubles must start on an even register
-                        next(session.int_iter)
-
-                    if session.getstate()[1] == len(self.ARG_REGS) - 2:
-                        mapped_classes.append(next(session.int_iter))
-                        mapped_classes.append(next(session.both_iter))
-                    else:
-                        try:
-                            mapped_classes.append(next(session.int_iter))
-                            mapped_classes.append(next(session.int_iter))
-                        except StopIteration:
-                            mapped_classes.append(next(session.both_iter))
-                            mapped_classes.append(next(session.both_iter))
+                    mapped_classes.extend(session.allocate_vfp(2))
                 elif cls == "NO_CLASS":
                     raise NotImplementedError("Bug. Report to @rhelmot")
                 elif cls == "MEMORY":
@@ -2862,15 +2943,20 @@ class SimCCARMHF(SimCCARM):
                     except StopIteration:
                         mapped_classes.append(next(session.both_iter))
                 elif cls == "SINGLEP":
-                    try:
-                        mapped_classes.append(next(session.fp_iter))
-                    except StopIteration:
-                        mapped_classes.append(next(session.both_iter))
+                    mapped_classes.extend(session.allocate_vfp(1))
                 else:
                     raise NotImplementedError("Bug. Report to @rhelmot")
         except StopIteration:
             session.setstate(state)
-            mapped_classes = [next(session.both_iter) for _ in classification]
+            if any(cls in {"DOUBLEP", "SINGLEP"} for cls in classification):
+                session.exhaust_vfp_argument_registers()
+            if "DOUBLEP" in classification:
+                while session.both_iter.getstate() % 8 != 0:
+                    next(session.both_iter)
+            assert arg_type.size is not None
+            size = arg_type.size // self.arch.byte_width
+            slots = max(1, (size + self.arg_slot_size - 1) // self.arg_slot_size)
+            mapped_classes = [next(session.both_iter) for _ in range(slots)]
 
         return refine_locs_with_struct_type(self.arch, mapped_classes, arg_type)
 
@@ -3089,6 +3175,10 @@ class SimCCAArch64LinuxSyscall(SimCCSyscall):
     RETURN_VAL = SimRegArg("x0", 8)
     RETURN_ADDR = SimRegArg("ip_at_syscall", 8)
     ARCH = archinfo.ArchAArch64
+    # The kernel writes all 64 bits of x0 and preserves every other register. Without x0 here, a syscall declared to
+    # return a 32-bit int (an fd_t) defines only w0, and a later read of x0 takes its upper half from the value x0
+    # held before the svc, such as an AT_FDCWD first argument.
+    CALLER_SAVED_REGS = ["x0"]
 
     @classmethod
     def _match(cls, arch, args, sp_delta, unused_hint=None, extra_pop=None, **kwargs):  # pylint: disable=unused-argument
@@ -3178,7 +3268,8 @@ class SimCCRISCV64(SimCC):
 
                         reg = next(session.fp_iter) if cls == "FLOAT" else next(session.int_iter)
 
-                        is_field_fp = isinstance(field_ty, (SimTypeFloat, SimTypeDouble))
+                        named_ty = field_ty.type if isinstance(field_ty, TypeRef) else field_ty
+                        is_field_fp = isinstance(named_ty, (SimTypeFloat, SimTypeDouble))
                         field_size_bits = field_ty.size if field_ty.size is not None else 0
                         locs_dict[name] = reg.refine(size=field_size_bits // 8, arch=self.arch, is_fp=is_field_fp)
                     return SimStructArg(arg_type, locs_dict)
@@ -3237,6 +3328,9 @@ class SimCCRISCV64(SimCC):
         return refine_locs_with_struct_type(self.arch, locs, arg_type)
 
     def _flatten(self, ty) -> dict[int, list] | None:
+        if isinstance(ty, TypeRef):
+            # a struct field or array element can be a named type; flatten the type it names
+            return self._flatten(ty.type)
         result = defaultdict(list)
         if isinstance(ty, SimStruct):
             for field, subty in ty.fields.items():
@@ -3343,8 +3437,13 @@ class SimCCO32(SimCC):
             can_use_fp = True
             for idx, cls in enumerate(classification):
                 if cls == "DOUBLEP":
-                    mapped_classes.append(next(session.fp_iter))
-                    mapped_classes.append(next(session.fp_iter))
+                    # A double in 32-bit FPRs is an even/odd pair whose even register holds the low word on either
+                    # byte order. refine_locs_with_struct_type takes locations in address order, and on big-endian
+                    # the high word comes first in memory, so the odd register is listed first there.
+                    pair = [next(session.fp_iter), next(session.fp_iter)]
+                    if self.arch.memory_endness == archinfo.Endness.BE:
+                        pair.reverse()
+                    mapped_classes.extend(pair)
                     if isinstance(arg_type, SimStruct) and idx < 2 and can_use_fp:
                         next(session.fp_iter)  # consume next two fp regs since it's double precision
                         next(session.fp_iter)
@@ -3380,14 +3479,15 @@ class SimCCO32(SimCC):
             chunksize = self.arch.bytes
         # treat BOT as INTEGER
         nchunks = 1 if isinstance(ty, SimTypeBottom) else (ty.size // self.arch.byte_width + chunksize - 1) // chunksize
-        if isinstance(ty, (SimTypeInt, SimTypeChar, SimTypePointer, SimTypeNum, SimTypeBottom, SimTypeReference)):
-            return ["INTEGER"] * nchunks
+        # SimTypeFloat is a SimTypeReg, so it is checked first
         if isinstance(ty, (SimTypeFloat,)):
             if ty.size == 64:
                 return ["DOUBLEP"]
             if ty.size == 32:
                 return ["SINGLEP"]
             return ["NO_CLASS"]
+        if isinstance(ty, (SimTypeReg, SimTypeNum, SimTypeBottom, SimTypeEnum, SimTypeBitfield)):
+            return ["INTEGER"] * nchunks
         if isinstance(ty, (SimStruct, SimTypeFixedSizeArray, SimUnion)):
             flattened = self._flatten(ty)
             if flattened is None:
@@ -3424,6 +3524,9 @@ class SimCCO32(SimCC):
         return "SSE"
 
     def _flatten(self, ty) -> dict[int, list[SimType]] | None:
+        if isinstance(ty, TypeRef):
+            # a struct field, array element or union member can be a named type; flatten the type it names
+            return self._flatten(ty.type)
         result: dict[int, list[SimType]] = defaultdict(list)
         if isinstance(ty, SimStruct):
             if ty.packed:
@@ -3488,6 +3591,116 @@ class SimCCN64(SimCC):
     RETURN_VAL = SimRegArg("v0", 8)
     ARCH = archinfo.ArchMIPS64
 
+    # An argument occupies ceil(size / 8) consecutive 64-bit slots, the first eight of which are
+    # a0-a7 and the rest the stack from the caller's own sp; a type that wants 16-byte alignment
+    # starts on an even slot, and anything else may straddle a7 into the stack. Measured with gcc
+    # 14.3.0 -mabi=64 for mips64el: f(u64 x 3, unsigned __int128) passes the wide value in a4:a5 and
+    # leaves a3 unused, f(u64 x 6, struct {u64 x 3}) straddles a6:a7 into the first stack slot, and
+    # the ninth 64-bit argument of f(u64 x 9) is read at the caller's sp. clang 21.1.8 agrees except
+    # that it does not pad to an even slot. A slot holding one double travels in the floating-point
+    # argument registers instead -- clang reads struct {double a; u64 b;} as f12 and a1 -- which this
+    # convention cannot express while FP_ARG_REGS is empty, so a floating-point member is left to the
+    # base class.
+    def next_arg(self, session, arg_type):
+        if isinstance(arg_type, TypeRef):
+            arg_type = arg_type.type
+        if isinstance(arg_type, (SimTypeArray, SimTypeFixedSizeArray)):  # hack
+            arg_type = SimTypePointer(arg_type.elem_type).with_arch(self.arch)
+        size = self._byte_size(arg_type)
+        if size is None or not self._placeable(arg_type):
+            return super().next_arg(session, arg_type)
+        slot = self.arg_slot_size
+        if not isinstance(arg_type, (SimStruct, SimUnion)) and size <= slot:
+            return super().next_arg(session, arg_type)
+        taken = self._slots_taken(session)
+        if taken is None:
+            return super().next_arg(session, arg_type)
+        if self._wants_even_slot(arg_type) and taken % 2:
+            self._next_slot(session)
+        locations = [self._next_slot(session) for _ in range((size + slot - 1) // slot)]
+        return refine_locs_with_struct_type(self.arch, self._wordsize_locs(locations), arg_type)
+
+    @staticmethod
+    def _next_slot(session: ArgSession) -> SimRegArg | SimStackArg:
+        """
+        The next argument slot: a0-a7 while they last, then the stack.
+        """
+        try:
+            return next(session.int_iter)
+        except StopIteration:
+            return next(session.both_iter)
+
+    def _slots_taken(self, session: ArgSession) -> int | None:
+        """
+        How many slots the session has handed out, counting the registers and the stack as the one
+        sequence the ABI describes -- or None when it is not that sequence. With FP_ARG_REGS empty
+        the base class spends a stack slot on a floating-point argument while a0-a7 are still free,
+        and after that nothing here knows which slot comes next, so the base class's answer is the
+        one to keep.
+        """
+        taken = session.int_iter.getstate()
+        start = self.STACKARG_SP_BUFF + self.STACKARG_SP_DIFF
+        spilled = (session.both_iter.getstate() - start) // self.arg_slot_size
+        if taken < len(self.ARG_REGS):
+            return None if spilled else taken
+        return len(self.ARG_REGS) + spilled
+
+    def _wants_even_slot(self, ty: SimType) -> bool:
+        """
+        Whether the type's alignment is wider than one slot, which is what makes it start on an
+        even-numbered one.
+        """
+        try:
+            alignment = ty.alignment
+        except (AngrTypeError, ValueError):
+            return False
+        return alignment is not NotImplemented and alignment > self.arg_slot_size
+
+    def _placeable(self, ty: SimType) -> bool:
+        """
+        Whether every part of the type has a layout this convention can describe. A floating-point
+        member belongs in the floating-point argument registers, which SimCCN64 does not declare; an
+        array needs a length and a sized element; an aggregate with no members has only a size; and a
+        member with no size gets no entry in SimStruct.offsets, which refine_locs_with_struct_type
+        reads for every field.
+        """
+        if isinstance(ty, SimTypeFloat):
+            return False
+        if isinstance(ty, (SimTypeArray, SimTypeFixedSizeArray)):
+            return ty.length is not None and self._byte_size(ty.elem_type) is not None and self._placeable(ty.elem_type)
+        if isinstance(ty, SimStruct):
+            return bool(ty.fields) and all(
+                self._byte_size(field) is not None and self._placeable(field) for field in ty.fields.values()
+            )
+        if isinstance(ty, SimUnion):
+            return bool(ty.members) and all(
+                self._byte_size(member) is not None and self._placeable(member) for member in ty.members.values()
+            )
+        return True
+
+    def _byte_size(self, ty: SimType) -> int | None:
+        """
+        The type's size in bytes, or None when it has none to lay out. Reading it can raise instead
+        of answering: SimStruct and SimUnion need an arch to size themselves, and a member that
+        cannot size itself propagates.
+        """
+        try:
+            size = ty.size
+        except (AngrTypeError, ValueError):
+            return None
+        return size // self.arch.byte_width if size else None
+
+    def _wordsize_locs(self, locations: list[SimRegArg | SimStackArg]) -> list[SimRegArg | SimStackArg]:
+        """
+        The slots as word-sized locations, which is the contract refine_locs_with_struct_type keeps.
+        An n32 slot is eight bytes wide in a register file archinfo calls thirty-two-bit, so it has
+        to arrive as two words.
+        """
+        width = self.arch.bytes
+        if width == self.arg_slot_size:
+            return locations
+        return [loc.refine(width, offset=offset) for loc in locations for offset in range(0, self.arg_slot_size, width)]
+
 
 SimCCO64 = SimCCN64  # compatibility
 
@@ -3536,6 +3749,10 @@ class SimCCPowerPC(SimCC):
     FP_RETURN_VAL = SimLyingRegArg("fpr1")  # single-precision values travel as doubles
     ARCH = archinfo.ArchPPC32
 
+    @property
+    def fp_args(self):
+        return SerializableListIterator([SimRegArg(reg, self.arch.registers[reg][1]) for reg in self.FP_ARG_REGS])
+
 
 class SimCCPowerPCLinuxSyscall(SimCCSyscall):
     # TODO: Make sure all the information is correct
@@ -3561,11 +3778,108 @@ class SimCCPowerPCLinuxSyscall(SimCCSyscall):
 class SimCCPowerPC64(SimCC):
     ARG_REGS = ["r3", "r4", "r5", "r6", "r7", "r8", "r9", "r10"]
     FP_ARG_REGS = [f"fpr{i}" for i in range(1, 14)]
+    # ELFv1 §3.2.3 places the eight GPR slots at SP+48.
     STACKARG_SP_BUFF = 0x70
     RETURN_ADDR = SimRegArg("lr", 8)
     RETURN_VAL = SimRegArg("r3", 8)
     FP_RETURN_VAL = SimLyingRegArg("fpr1")  # single-precision values travel as doubles
     ARCH = archinfo.ArchPPC64
+
+    # ELFv2: https://openpowerfoundation.org/specifications/64bitelfabi/ section 2.2.3
+    # ELFv1: https://refspecs.linuxfoundation.org/ELF/ppc64/PPC-elf64abi.html section 3.2.3
+    def next_arg(self, session: ArgSession, arg_type: SimType) -> SimFunctionArgument:
+        if isinstance(arg_type, TypeRef):
+            arg_type = arg_type.type
+        if isinstance(arg_type, (SimTypeArray, SimTypeFixedSizeArray)):  # hack, as in SimCC.next_arg
+            arg_type = SimTypePointer(arg_type.elem_type).with_arch(self.arch)
+        if arg_type._arch is None:
+            arg_type = arg_type.with_arch(self.arch)
+        if opaque_cpp_class(arg_type):
+            # A class sim_type could not resolve has a size and no members. Pass it as an integer of
+            # that size, which is what SimCCSystemVAMD64._classify calls it: refine_locs_with_struct_type
+            # would lay it out as a 32-bit int whatever its size.
+            assert arg_type.size is not None
+            arg_type = SimTypeNum(arg_type.size, signed=False).with_arch(self.arch)
+        aggregate = isinstance(arg_type, (SimStruct, SimUnion))
+        wide_integer = (
+            isinstance(arg_type, (SimTypeReg, SimTypeNum))
+            and not isinstance(arg_type, SimTypeFloat)
+            and arg_type.size is not None
+            and arg_type.size > self.arch.bits
+        )
+        if arg_type.size is None or not (aggregate or wide_integer):
+            # A scalar that fits one doubleword, any floating-point value, and a type with no layout of
+            # its own (a string, whose size is a placeholder) are placed by the base class as before.
+            return super().next_arg(session, arg_type)
+
+        # An integer wider than a doubleword, and any struct or union, is passed by value in as many
+        # consecutive doublewords of the parameter save area as it needs. The first eight are r3-r10
+        # and the rest are memory, and an argument may take the last register and carry on into memory.
+        size = (arg_type.size + self.arch.byte_width - 1) // self.arch.byte_width
+        if aggregate and not size:
+            # Only "each parameter of a non-zero size is allocated to at least one doubleword", so an
+            # empty aggregate takes none, as it does in SimCCSystemVAMD64.
+            return refine_locs_with_struct_type(self.arch, [], arg_type)
+        alignment = self._aggregate_alignment(arg_type) if aggregate else 1
+        # The size of an aggregate "is always a multiple of the alignment of the object", which includes
+        # its tail padding. SimUnion's size leaves that padding out (union {int; char[5]} is 5 bytes to it
+        # and 8 to C), and SimStruct's did too before SimStruct.size learned to add it, so round the size
+        # up here; a size that already includes the padding is unchanged. Without it every later argument
+        # lands a doubleword early and a short aggregate sits at the wrong end of its doubleword on
+        # big-endian.
+        size = (size + alignment - 1) // alignment * alignment
+        first = self._next_doubleword(session)
+        if alignment > self.arch.bytes and self._save_area_index(first) % 2:
+            # An aggregate is aligned by its own alignment, so one that needs more than a doubleword
+            # starts on an even one and the doubleword before it is skipped.
+            first = self._next_doubleword(session)
+        locs = [first] + [self._next_doubleword(session) for _ in range(self._doublewords(size) - 1)]
+        if not aggregate:
+            # the doublewords are in address order
+            return SimComboArg(_least_significant_first(self.arch, locs))
+        # An aggregate smaller than a doubleword sits in the least-significant bits of it, which is the
+        # highest-addressed bytes on big-endian. One a doubleword or wider is padded at its tail and starts
+        # at offset 0.
+        big_endian = self.arch.memory_endness == archinfo.Endness.BE
+        offset = self.arch.bytes - size if big_endian and size < self.arch.bytes else 0
+        return refine_locs_with_struct_type(self.arch, locs, arg_type, offset=offset)
+
+    def _doublewords(self, size: int) -> int:
+        """How many doublewords of the parameter save area an argument of ``size`` bytes occupies."""
+        return (size + self.arch.bytes - 1) // self.arch.bytes
+
+    @staticmethod
+    def _aggregate_alignment(arg_type: SimType) -> int:
+        """An aggregate's alignment in bytes, which its size is rounded up to.
+
+        It also decides whether the aggregate starts on an even doubleword: gcc's
+        ``rs6000_function_arg_boundary`` returns 128 for an aggregate aligned to more than 64 bits, and
+        ``PARM_BOUNDARY`` for a scalar, which is why only an aggregate is asked. An aggregate none of
+        whose members can say how it is aligned (its alignment is NotImplemented) is taken as
+        byte-aligned.
+        """
+        alignment = arg_type.alignment
+        return alignment if isinstance(alignment, int) and alignment > 0 else 1
+
+    def _save_area_index(self, loc: SimFunctionArgument) -> int:
+        """Which doubleword of the parameter save area a location is, counting from zero."""
+        if isinstance(loc, SimRegArg):
+            return self.ARG_REGS.index(loc.reg_name)
+        assert isinstance(loc, SimStackArg)
+        offset = loc.stack_offset - self.STACKARG_SP_BUFF - self.STACKARG_SP_DIFF
+        return len(self.ARG_REGS) + offset // self.arch.bytes
+
+    def _next_doubleword(self, session: ArgSession) -> SimFunctionArgument:
+        """The next doubleword of the parameter save area: a register while there is one, then memory."""
+        try:
+            return next(session.int_iter)
+        except StopIteration:
+            return next(session.both_iter)
+
+
+class SimCCPowerPC64ELFv2(SimCCPowerPC64):
+    # ELFv2 §2.2.3.3 places the same eight GPR slots at SP+32.
+    STACKARG_SP_BUFF = 0x60
 
 
 class SimCCPowerPC64LinuxSyscall(SimCCSyscall):
@@ -3888,12 +4202,24 @@ for k, vs in ARCH_NAME_ALIASES.items():
         ALIAS_TO_ARCH_NAME[v] = k
 
 
+def _uses_ppc64_elfv2(project: angr.Project) -> bool:
+    main_object = project.loader.main_object
+    abiv2 = getattr(main_object, "is_ppc64_abiv2", None)
+    if abiv2 is not None:
+        return abiv2
+    # An archive has no ELF header. Only use a project-wide ABI when its PPC64 members agree.
+    members = [obj for obj in main_object.child_objects if isinstance(obj.arch, archinfo.ArchPPC64)]
+    return bool(members) and all(getattr(obj, "is_ppc64_abiv2", False) for obj in members)
+
+
 def default_cc(
     arch: str,
     platform: str | None = "Linux",
     language: str | None = None,
     syscall: bool = False,
     default: type[SimCC] | None = None,
+    *,
+    project: angr.Project | None = None,
 ) -> type[SimCC] | None:
     """
     Return the default calling convention for a given architecture, platform, and language combination.
@@ -3903,6 +4229,7 @@ def default_cc(
     :param language:    The programming language name (e.g., "go").
     :param syscall:     Return syscall convention (True), or normal calling convention (False, default).
     :param default:     The default calling convention to return if nothing fits.
+    :param project:     Optional source of ELF ABI information when the architecture has multiple calling conventions.
     :return:            A default calling convention class if we can find one for the architecture, platform, and
                         language combination, or the default if nothing fits.
     """
@@ -3917,20 +4244,19 @@ def default_cc(
 
     cc_map = SYSCALL_CC if syscall else DEFAULT_CC
 
-    if arch in cc_map:
-        if platform not in cc_map[arch]:
-            if default is not None:
-                return default
-            if "Linux" in cc_map[arch]:
-                return cc_map[arch]["Linux"]
-            if "default" in cc_map[arch]:
-                return cc_map[arch]["default"]
-        return cc_map[arch][platform]
+    if arch not in cc_map:
+        arch = unify_arch_name(arch)
+        if arch not in cc_map or platform not in cc_map[arch]:
+            return default
+    elif platform not in cc_map[arch]:
+        if default is not None:
+            return default
+        platform = "Linux" if "Linux" in cc_map[arch] else "default"
 
-    alias = unify_arch_name(arch)
-    if alias not in cc_map or platform not in cc_map[alias]:
-        return default
-    return cc_map[alias][platform]
+    cc_cls = cc_map[arch][platform]
+    if cc_cls is SimCCPowerPC64 and project is not None and _uses_ppc64_elfv2(project):
+        return SimCCPowerPC64ELFv2
+    return cc_cls
 
 
 def project_language(project) -> str | None:
@@ -3948,8 +4274,7 @@ def project_language(project) -> str | None:
 
 def default_cc_for_project(project, syscall: bool = False, default: type[SimCC] | None = None) -> type[SimCC] | None:
     """
-    Return the default calling convention for a project, taking its architecture, platform and detected source
-    language into account.
+    Return the project's default calling convention based on architecture, platform, source language and ELF ABI.
     """
     if project is None:
         return default
@@ -3964,6 +4289,7 @@ def default_cc_for_project(project, syscall: bool = False, default: type[SimCC] 
         language=language,
         syscall=syscall,
         default=default,
+        project=project,
     )
 
 
