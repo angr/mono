@@ -42,6 +42,13 @@ let
   z3LibraryDir = "${z3-solver}/${python.sitePackages}/z3/lib";
 
   unicornLayout = import ./unicornlib-layout.nix lib angrSrc;
+  # Since pull request 6658 of angr/angr, CMakeLists.txt imports pyvex only when
+  # PYVEX_DIR is not set, so that a cross build can name the target's pyvex.
+  # Such a tree is given the pyvex-native store path through that variable and
+  # its import is left alone; an older tree has the import replaced, as before.
+  unicornTakesPyvexDir = lib.hasInfix "if(NOT PYVEX_DIR)\n" (
+    builtins.readFile (angrSrc + "/native/unicornlib/CMakeLists.txt")
+  );
   pythonWithNanobind = python.withPackages (ps: [ ps.nanobind ]);
   pyvexLayout = import ./pyvex-layout.nix lib pyvexSrc;
 in
@@ -320,24 +327,42 @@ rec {
       pyvex-native
     ];
 
-    postPatch = ''
-      python3 - <<'PATCH'
-      import pathlib
+    postPatch =
+      if unicornTakesPyvexDir then
+        ''
+          python3 - <<'PATCH'
+          import pathlib
 
-      f = pathlib.Path("CMakeLists.txt")
-      s = f.read_text()
-      find = s.index("import pathlib, pyvex;")
-      start = s.rindex("execute_process(\n", 0, find)
-      end = s.index("\n)\n", start) + 3
-      block = s[start:end]
-      assert "OUTPUT_VARIABLE PYVEX_DIR" in block, "angr's unicornlib no longer finds pyvex by importing it"
-      s = s[:start] + 'set(PYVEX_DIR "${pyvex-native}")\n' + s[end:]
-      stub = '"import pyvex; from nanobind.stubgen import main; main()"'
-      assert s.count(stub) == 1, "angr's unicornlib stub step no longer imports pyvex before stubgen"
-      s = s.replace(stub, '"from nanobind.stubgen import main; main()"')
-      f.write_text(s)
-      PATCH
-    '';
+          f = pathlib.Path("CMakeLists.txt")
+          s = f.read_text()
+          guard = s.index("if(NOT PYVEX_DIR)\n")
+          block = s[guard : s.index("\nendif()\n", guard)]
+          assert "import pathlib, pyvex;" in block and "OUTPUT_VARIABLE PYVEX_DIR" in block, "angr's unicornlib no longer skips its pyvex import when PYVEX_DIR is set"
+          stub = '"import pyvex; from nanobind.stubgen import main; main()"'
+          assert s.count(stub) == 1, "angr's unicornlib stub step no longer imports pyvex before stubgen"
+          s = s.replace(stub, '"from nanobind.stubgen import main; main()"')
+          f.write_text(s)
+          PATCH
+        ''
+      else
+        ''
+          python3 - <<'PATCH'
+          import pathlib
+
+          f = pathlib.Path("CMakeLists.txt")
+          s = f.read_text()
+          find = s.index("import pathlib, pyvex;")
+          start = s.rindex("execute_process(\n", 0, find)
+          end = s.index("\n)\n", start) + 3
+          block = s[start:end]
+          assert "OUTPUT_VARIABLE PYVEX_DIR" in block, "angr's unicornlib no longer finds pyvex by importing it"
+          s = s[:start] + 'set(PYVEX_DIR "${pyvex-native}")\n' + s[end:]
+          stub = '"import pyvex; from nanobind.stubgen import main; main()"'
+          assert s.count(stub) == 1, "angr's unicornlib stub step no longer imports pyvex before stubgen"
+          s = s.replace(stub, '"from nanobind.stubgen import main; main()"')
+          f.write_text(s)
+          PATCH
+        '';
 
     # See unicornlibCMake: CMake compiles by absolute path and assert() keeps
     # it in __FILE__.
@@ -350,7 +375,8 @@ rec {
       "-DCMAKE_BUILD_RPATH=${pyvex-native}/lib"
       "-DCMAKE_INSTALL_PREFIX=${placeholder "out"}"
       "-DPython_EXECUTABLE=${pythonWithNanobind}/bin/python3"
-    ];
+    ]
+    ++ lib.optionals unicornTakesPyvexDir [ "-DPYVEX_DIR=${pyvex-native}" ];
 
     # install() puts the module and the stub in <prefix>/angr; lib/ is where
     # natives-all and python.nix look.

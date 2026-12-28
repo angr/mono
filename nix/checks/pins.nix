@@ -54,6 +54,20 @@ assert reject (check "angr" [ "z3-solver>=99" ] z3);
 assert reject (check "angr" [ "z3-solver~=5.1" ] z3);
 assert reject (check "angr" [ "z3-solver==5.1.*" ] z3);
 assert reject (check "angr" [ "z3-solver==5.1.0.0; sys_platform == 'linux'" ] z3);
+# angr asks for one Z3 outside the browser and another inside it; only the first is ours.
+assert check "angr" [ "z3-solver==5.1.0.0; sys_platform != 'emscripten'" ] z3;
+assert check "angr" [ "z3-solver==5.1.0.0;sys_platform!=\"emscripten\"" ] z3;
+assert check "angr" [ "z3-solver; sys_platform != 'emscripten'" ] z3;
+assert check "angr" [ "z3-solver==99; sys_platform == 'emscripten'" ] z3;
+assert reject (check "angr" [ "z3-solver==99; sys_platform != 'emscripten'" ] z3);
+assert reject (check "angr" [ "z3-solver~=5.1; sys_platform != 'emscripten'" ] z3);
+assert reject (
+  check "angr" [ "z3-solver==5.1.0.0; sys_platform != 'emscripten' and os_name == 'nt'" ] z3
+);
+assert reject (
+  check "angr" [ "z3-solver==5.1.0.0; sys_platform == 'emscripten' or os_name == 'posix'" ] z3
+);
+assert reject (check "angr" [ "z3-solver==5.1.0.0; platform_system != 'Emscripten'" ] z3);
 assert reject (check "other-component" [ "z3-solver==5.0.0.0" ] z3);
 assert reject (check "claripy" [ "z3-solver==4.13.0.0" ] { z3-solver = "5.2.0.0"; });
 assert reject (check "angr" [ "z3-solver==5.0.0.0" ] { z3-solver = "5.2.0.0"; });
@@ -102,6 +116,19 @@ assert
     project.dependencies = [ "z3-solver==5.5.0.0" ];
     build-system.requires = [ "z3-solver==5.5.0.0" ];
   } == "5.5.0.0";
+assert
+  select {
+    project.dependencies = [
+      "z3-solver==5.5.0.0; sys_platform != 'emscripten'"
+      "z3-solver==5.3.3.0; sys_platform == 'emscripten'"
+    ];
+  } == "5.5.0.0";
+assert reject (select {
+  project.dependencies = [
+    "z3-solver==99; sys_platform != 'emscripten'"
+    "z3-solver==5.3.3.0; sys_platform == 'emscripten'"
+  ];
+});
 assert reject (select {
   project.dependencies = [ "z3-solver==99" ];
 });
@@ -160,5 +187,16 @@ assert reject (selectPython {
 });
 assert reject (selectPython {
   project.dependencies = [ "pycparser~=3.11.0; python_version >= '3.12'" ];
+});
+assert
+  selectPython {
+    project.dependencies = [ "pycparser~=3.11.0; sys_platform != 'emscripten'" ];
+  } == "3.11.0";
+assert
+  selectPython {
+    project.dependencies = [ "pycparser~=3.13; sys_platform == 'emscripten'" ];
+  } == "3.0.0";
+assert reject (selectPython {
+  project.dependencies = [ "pycparser~=3.13; sys_platform != 'emscripten'" ];
 });
 true

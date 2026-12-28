@@ -37,6 +37,25 @@ let
       throw "compatible-release constraint ~=${version} needs at least two release components"
     else
       lib.concatStringsSep "." (lib.init prefix ++ [ (toString ((lib.toInt (lib.last prefix)) + 1)) ]);
+  # The package set builds for Linux and macOS, never for the browser. So a
+  # requirement marked `sys_platform == 'emscripten'` is not ours to satisfy, and
+  # one marked `sys_platform != 'emscripten'` applies as if it had no marker.
+  # Every other marker on a checked package stays refused below.
+  forThisPlatform =
+    spec:
+    let
+      marked = builtins.match "([^;]*);[[:space:]]*sys_platform[[:space:]]*(==|!=)[[:space:]]*['\"]emscripten['\"][[:space:]]*" spec;
+    in
+    if marked == null then
+      {
+        applies = true;
+        requirement = spec;
+      }
+    else
+      {
+        applies = builtins.elemAt marked 1 == "!=";
+        requirement = builtins.head marked;
+      };
   check =
     {
       component,
@@ -46,7 +65,8 @@ let
     builtins.all (
       spec:
       let
-        parsed = builtins.match "[[:space:]]*([A-Za-z0-9][A-Za-z0-9._-]*)(.*)" spec;
+        marked = forThisPlatform spec;
+        parsed = builtins.match "[[:space:]]*([A-Za-z0-9][A-Za-z0-9._-]*)(.*)" marked.requirement;
         name =
           if parsed == null then
             throw "${component}: invalid requirement ${spec}"
@@ -77,7 +97,8 @@ let
           else
             throw "${component} requires ${spec}, but mono provides ${name} ${actual}; update its pin and compatibility checks";
       in
-      if builtins.hasAttr name provided then builtins.all checkConstraint constraints else true
+      !marked.applies
+      || (if builtins.hasAttr name provided then builtins.all checkConstraint constraints else true)
     ) requirements;
   checkPython =
     {
@@ -92,7 +113,8 @@ let
     builtins.all (
       spec:
       let
-        parsed = builtins.match "[[:space:]]*([A-Za-z0-9][A-Za-z0-9._-]*)(.*)" spec;
+        marked = forThisPlatform spec;
+        parsed = builtins.match "[[:space:]]*([A-Za-z0-9][A-Za-z0-9._-]*)(.*)" marked.requirement;
         name =
           if parsed == null then
             throw "${component}: invalid requirement ${spec}"
@@ -132,7 +154,7 @@ let
           else
             throw "${component} requires ${spec}, but mono provides ${wanted} ${version}; update its package choices";
       in
-      name != wanted || builtins.all checkConstraint constraints
+      !marked.applies || name != wanted || builtins.all checkConstraint constraints
     ) requirements;
 in
 {
