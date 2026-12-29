@@ -66,7 +66,7 @@ def const_with_value(expr: ailment.Expr.Const, value: int) -> ailment.Expr.Const
     """
     Return a copy of ``expr`` carrying ``value``. AIL expressions are immutable.
     """
-    return expr.copy_with(value=value)
+    return ailment.Expr.Const(expr.idx, value, expr.bits, **expr.tags)
 
 
 def copy_expr_with_tags(expr: ailment.Expr.Expression, **tags) -> ailment.Expr.Expression:
@@ -94,7 +94,7 @@ def update_jump_target(stmt: ailment.Stmt.Jump, old_addr: int, new_addr: int) ->
     """
     target = stmt.target
     if isinstance(target, ailment.Expr.Const) and target.value == old_addr:
-        return stmt.copy_with(target=const_with_value(target, new_addr))
+        return ailment.Stmt.Jump(stmt.idx, const_with_value(target, new_addr), stmt.target_idx, **stmt.tags)
     return None
 
 
@@ -105,14 +105,26 @@ def update_conditional_jump_target(
     A copy of a ConditionalJump in which every branch that points to ``old_addr`` points to ``new_addr``, or None if
     no branch points to ``old_addr``.
     """
-    updates = {}
+    changed = False
     tt = stmt.true_target
     if isinstance(tt, ailment.Expr.Const) and tt.value == old_addr:
-        updates["true_target"] = const_with_value(tt, new_addr)
+        tt = const_with_value(tt, new_addr)
+        changed = True
     ft = stmt.false_target
     if isinstance(ft, ailment.Expr.Const) and ft.value == old_addr:
-        updates["false_target"] = const_with_value(ft, new_addr)
-    return stmt.copy_with(**updates) if updates else None
+        ft = const_with_value(ft, new_addr)
+        changed = True
+    if not changed:
+        return None
+    return ailment.Stmt.ConditionalJump(
+        stmt.idx,
+        stmt.condition,
+        tt,
+        ft,
+        true_target_idx=stmt.true_target_idx,
+        false_target_idx=stmt.false_target_idx,
+        **stmt.tags,
+    )
 
 
 def update_jump_target_idx(block: ailment.Block, addr: int, old_idx: int | None, new_idx: int) -> bool:
@@ -166,7 +178,15 @@ def set_conditional_jump_targets(
     tt = stmt.true_target
     ft = stmt.false_target
     assert isinstance(tt, ailment.Expr.Const) and isinstance(ft, ailment.Expr.Const)
-    return stmt.copy_with(true_target=const_with_value(tt, true_addr), false_target=const_with_value(ft, false_addr))
+    return ailment.Stmt.ConditionalJump(
+        stmt.idx,
+        stmt.condition,
+        const_with_value(tt, true_addr),
+        const_with_value(ft, false_addr),
+        true_target_idx=stmt.true_target_idx,
+        false_target_idx=stmt.false_target_idx,
+        **stmt.tags,
+    )
 
 
 def remove_last_statement(node):
@@ -221,29 +241,6 @@ def remove_last_statements(node) -> bool:
         return r
     if type(node) is LoopNode:
         return remove_last_statements(node.sequence_node)
-    raise NotImplementedError(type(node))
-
-
-def append_statement(node, stmt):
-    if type(node) is CodeNode:
-        append_statement(node.node, stmt)
-        return
-    if type(node) is ailment.Block:
-        node.statements.append(stmt)
-        return
-    if type(node) is MultiNode:
-        if node.nodes:
-            append_statement(node.nodes[-1], stmt)
-        else:
-            raise NotImplementedError("MultiNode without nodes")
-        return
-    if type(node) is SequenceNode:
-        if node.nodes:
-            append_statement(node.nodes[-1], stmt)
-        else:
-            raise NotImplementedError("SequenceNode without nodes")
-        return
-
     raise NotImplementedError(type(node))
 
 
@@ -987,7 +984,7 @@ def is_empty_node(node) -> bool:
 
 def is_empty_or_label_only_node(node) -> bool:
     if isinstance(node, ailment.Block):
-        return not has_nonlabel_statements(node)
+        return all(isinstance(stmt, ailment.Stmt.Label) for stmt in node.statements)
     if isinstance(node, MultiNode):
         return all(is_empty_or_label_only_node(n) for n in node.nodes)
     if isinstance(node, SequenceNode):
@@ -995,36 +992,11 @@ def is_empty_or_label_only_node(node) -> bool:
     return False
 
 
-def has_nonlabel_statements(block: ailment.Block) -> bool:
-    return bool(block.statements and any(not isinstance(stmt, ailment.Stmt.Label) for stmt in block.statements))
-
-
 def has_nonlabel_nonphi_statements(block: ailment.Block) -> bool:
     return bool(
         block.statements
         and any(not (isinstance(stmt, ailment.Stmt.Label) or is_phi_assignment(stmt)) for stmt in block.statements)
     )
-
-
-def first_nonlabel_statement(block: ailment.Block | MultiNode) -> ailment.Stmt.Statement | None:
-    if isinstance(block, MultiNode):
-        for n in block.nodes:
-            stmt = first_nonlabel_statement(n)
-            if stmt is not None:
-                return stmt
-        return None
-
-    for stmt in block.statements:
-        if not isinstance(stmt, ailment.Stmt.Label):
-            return stmt
-    return None
-
-
-def first_nonlabel_statement_id(block: ailment.Block) -> int | None:
-    for idx, stmt in enumerate(block.statements):
-        if not isinstance(stmt, ailment.Stmt.Label):
-            return idx
-    return len(block.statements)
 
 
 def first_nonlabel_nonphi_statement(block: ailment.Block | MultiNode) -> ailment.Stmt.Statement | None:
@@ -1041,13 +1013,6 @@ def first_nonlabel_nonphi_statement(block: ailment.Block | MultiNode) -> ailment
     return None
 
 
-def last_nonlabel_statement(block: ailment.Block) -> ailment.Stmt.Statement | None:
-    for stmt in reversed(block.statements):
-        if not isinstance(stmt, ailment.Stmt.Label):
-            return stmt
-    return None
-
-
 def last_node(node: BaseNode | Block) -> BaseNode | ailment.Block | None:
     """
     Get the last node in a sequence or code node.
@@ -1059,15 +1024,6 @@ def last_node(node: BaseNode | Block) -> BaseNode | ailment.Block | None:
             return None
         return last_node(node.nodes[-1])
     return node
-
-
-def first_nonlabel_node(seq: SequenceNode) -> BaseNode | ailment.Block | None:
-    for node in seq.nodes:
-        inner_node = node.node if isinstance(node, CodeNode) else node
-        if isinstance(inner_node, ailment.Block) and not has_nonlabel_statements(inner_node):
-            continue
-        return node
-    return None
 
 
 def first_nonlabel_nonphi_node(seq: SequenceNode) -> BaseNode | ailment.Block | None:
@@ -1116,14 +1072,6 @@ def add_labels(graph: networkx.DiGraph, ail_manager: ailment.Manager):
         new_graph.add_edge(nodes_map[src], nodes_map[dst])
 
     return new_graph
-
-
-def update_labels(graph: networkx.DiGraph, ail_manager: ailment.Manager):
-    """
-    A utility function to recreate the labels for every node in an AIL graph. This useful when you are working with
-    a graph where only _some_ of the nodes have labels.
-    """
-    return add_labels(remove_labels(graph), ail_manager)
 
 
 def _flatten_structured_node(packed_node: SequenceNode | MultiNode) -> list[ailment.Block]:
@@ -1797,17 +1745,6 @@ def decompile_functions(
     return decompilation
 
 
-def calls_in_graph(graph: networkx.DiGraph, consider_conditions: bool = False) -> int:
-    """
-    Counts the number of calls in a graph full of AIL Blocks
-    """
-    counter = AILBlockCallCounter(consider_conditions=consider_conditions)
-    for node in graph.nodes:
-        counter.walk(node)
-
-    return counter.calls
-
-
 def call_exprs_in_graph(
     graph: networkx.DiGraph, consider_conditions: bool = False
 ) -> list[tuple[tuple[Address, int], ailment.expression.Call]]:
@@ -1820,10 +1757,6 @@ def call_exprs_in_graph(
     # the above has an interface which includes nullable addresses because block can be none
     # but we always specify block here so we can ignore the Nones
     return cast(list[tuple[tuple[Address, int], ailment.expression.Call]], counter.call_exprs)
-
-
-def has_addr_dups(graph: networkx.DiGraph[Block]) -> bool:
-    return len({block.addr for block in graph}) != len(graph)
 
 
 def find_block_by_addr(graph: networkx.DiGraph, addr, insn_addr=False) -> ailment.Block:
@@ -1854,28 +1787,6 @@ def sequence_to_blocks(seq: BaseNode) -> list[ailment.Block]:
     walker = SequenceToBlocks()
     walker.walk(seq)
     return walker.blocks
-
-
-def sequence_to_statements(
-    seq: BaseNode, exclude=(ailment.statement.Jump, ailment.statement.Jump)
-) -> list[ailment.statement.Statement]:
-    """
-    Converts a sequence node (BaseNode) to a list of ailment Statements contained in it and all its children.
-    May exclude certain types of statements.
-    """
-    statements = []
-    blocks = sequence_to_blocks(seq)
-    block: ailment.Block
-    for block in blocks:
-        if not block.statements:
-            continue
-
-        for stmt in block.statements:
-            if isinstance(stmt, exclude):
-                continue
-            statements.append(stmt)
-
-    return statements
 
 
 def remove_edges_in_ailgraph(
