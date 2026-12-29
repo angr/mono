@@ -136,11 +136,6 @@ class ConstantCollector(SequenceWalker):
     def _handle_Block(self, block: ailment.Block, **kwargs):
         self._block_viewer.walk(block)
 
-    def _handle_CascadingCondition(self, node, **kwargs):
-        for condition, _ in node.condition_and_nodes:
-            self._block_viewer.walk_expression(condition)
-        return super()._handle_CascadingCondition(node, **kwargs)
-
     def _handle_ConditionalBreak(self, node, **kwargs):
         self._block_viewer.walk_expression(node.condition)
         return super()._handle_ConditionalBreak(node, **kwargs)
@@ -631,9 +626,9 @@ class Decompiler(Analysis):
                 self._optimization_scratch = {}
                 self.notes.clear()
                 if reset_variable_names and self.func.addr in self.kb.dec_variables:
-                    # the first run created this function's variable manager; its variables would take the names
-                    # (a0 ...) the second run's ones need. A manager from an earlier decompilation is kept: it may
-                    # carry user names, and the first run already built on it
+                    # the first run created this function's variable manager, so nothing in it is a user edit for
+                    # the second run to carry over. A manager from an earlier decompilation is kept: the second run
+                    # clears it as the first did and re-applies the user edits that the first run carried into it
                     del self.kb.dec_variables[self.func.addr]
                 cache = new_cache()
                 variable_map = VariableMap()
@@ -799,7 +794,7 @@ class Decompiler(Analysis):
                     **self.options_to_params(self.options_by_class["codegen"]),
                     **(
                         {"func_prototype": clinic.decompiled_prototype}
-                        if clinic.hidden_result_pointer_upgraded
+                        if (clinic.hidden_result_pointer_upgraded or clinic.reference_args_shown_as_pointers)
                         and issubclass(self._codegen_cls, CStructuredCodeGenerator)
                         else {}
                     ),

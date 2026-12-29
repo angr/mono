@@ -503,13 +503,19 @@ def switch_extract_bitwiseand_jumptable_info(last_stmt: ailment.Stmt.Jump) -> tu
             target = target.operand
             continue
         if isinstance(target, ailment.Expr.BinaryOp) and target.op == BinaryOpKind.Add:
-            if isinstance(target.operands[0], ailment.Expr.Const) and isinstance(target.operands[1], ailment.Expr.Load):
-                jump_addr_offset = target.operands[0].value
-                jumptable_load_addr = target.operands[1].addr
-                break
-            if isinstance(target.operands[1], ailment.Expr.Const) and isinstance(target.operands[0], ailment.Expr.Load):
-                jump_addr_offset = target.operands[1].value
-                jumptable_load_addr = target.operands[0].addr
+            offset, entry = target.operands
+            if not isinstance(offset, ailment.Expr.Const):
+                offset, entry = entry, offset
+            # A relative table may extend the loaded displacement before adding the base.
+            if (
+                isinstance(entry, ailment.Expr.Convert)
+                and entry.from_type == entry.to_type == ailment.Expr.Convert.TYPE_INT
+                and (entry.from_bits, entry.to_bits) in {(32, 64), (16, 32)}
+            ):
+                entry = entry.operand
+            if isinstance(offset, ailment.Expr.Const) and isinstance(entry, ailment.Expr.Load):
+                jump_addr_offset = offset.value
+                jumptable_load_addr = entry.addr
                 break
             return None
         if isinstance(target, ailment.Expr.Const):
@@ -1236,11 +1242,6 @@ class _NodeVVarWalker(SequenceWalker):
         else:
             super()._handle(node, **kwargs)
 
-    def _handle_CascadingCondition(self, node: CascadingConditionNode, **kwargs):
-        for cond, _ in node.condition_and_nodes:
-            self._handle(cond)
-        return super()._handle_CascadingCondition(node, **kwargs)
-
     def _handle_ConditionalBreak(self, node: ConditionalBreakNode, **kwargs):
         self._handle(node.condition)
 
@@ -1264,6 +1265,11 @@ _HOISTABLE_OPS = {
     BinaryOpKind.And,
     BinaryOpKind.Or,
     BinaryOpKind.Xor,
+    BinaryOpKind.LogicalAnd,
+    BinaryOpKind.LogicalOr,
+    BinaryOpKind.LogicalXor,
+    BinaryOpKind.CasCmpEQ,
+    BinaryOpKind.CasCmpNE,
 }
 
 
@@ -1271,6 +1277,8 @@ class ImpurityFinder(AILBlockViewer):
     """
     Find loads, calls and other operations that cannot be evaluated early or twice.
     """
+
+    _extra_expr_handler_types = (ailment.Expr.Let,)
 
     def __init__(self, allow_loads: bool):
         super().__init__()
@@ -1295,6 +1303,9 @@ class ImpurityFinder(AILBlockViewer):
         self.impure = True
 
     def _handle_MultiStatementExpression(self, expr_idx, expr, stmt_idx, stmt, block):
+        self.impure = True
+
+    def _handle_Let(self, expr_idx, expr, stmt_idx, stmt, block):
         self.impure = True
 
     def _handle_BinaryOp(self, expr_idx, expr: ailment.Expr.BinaryOp, stmt_idx, stmt, block):

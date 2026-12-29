@@ -18,7 +18,7 @@ from angr.analyses.decompiler.structurer_nodes import (
     SequenceNode,
     SwitchCaseNode,
 )
-from angr.utils.ail import is_phi_assignment
+from angr.utils.ail import has_call, is_phi_assignment
 from angr.utils.ssa import VVarUsesCollector
 
 
@@ -340,7 +340,7 @@ class ExpressionCounter(SequenceWalker):
         # a call inside a multi-statement expression stays there: folding its result into a use elsewhere would move
         # the call out of the condition that evaluates it, and ExpressionReplacer cannot place a statement in an
         # expression slot anyway
-        if isinstance(stmt, ailment.Stmt.SideEffectStatement):
+        if isinstance(stmt, ailment.Stmt.SideEffectStatement) or (isinstance(stmt, Assignment) and has_call(stmt.src)):
             return
         self._handle_Statement(idx, stmt, node)
 
@@ -504,7 +504,11 @@ class InterferenceChecker(SequenceWalker):
                 and not isinstance(stmt.src.target, str)
             ):
                 the_call = stmt.src
-            elif isinstance(stmt, ailment.Stmt.SideEffectStatement) and not isinstance(stmt.expr.target, str):
+            elif (
+                isinstance(stmt, ailment.Stmt.SideEffectStatement)
+                and isinstance(stmt.expr, ailment.Expr.Call)
+                and not isinstance(stmt.expr.target, str)
+            ):
                 the_call = stmt.expr
             if the_call is not None:
                 assert isinstance(the_call.target, ailment.Expr.Expression)
