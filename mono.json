@@ -3,9 +3,9 @@
   "components": {
     "angr": {
       "upstream": "https://github.com/angr/angr",
-      "commit": "d50fe2e75b10268342b2d665386645c50d1acbad",
-      "committed_at": "2026-12-30T09:18:07-07:00",
-      "subject": "uc_manager: preserve _uc_alloc_depth and allocation limits across copy() (#8280)",
+      "commit": "cb92a2af5cfbd5ca6eeb80aa3119ae1a70575278",
+      "committed_at": "2026-12-30T12:07:47-07:00",
+      "subject": "clarirs-z3: apply the solver timeout to min/max optimization (#8292)",
       "excluded": [],
       "sibling_sources_repointed_at_workspace": [
         "archinfo",
@@ -123,7 +123,7 @@
       "sibling_sources_repointed_at_workspace": []
     }
   },
-  "imported_at": "2026-12-30T16:22:34+00:00",
+  "imported_at": "2026-12-30T22:41:21+00:00",
   "fixtures": {
     "binaries": {
       "upstream": "https://github.com/angr/binaries",
