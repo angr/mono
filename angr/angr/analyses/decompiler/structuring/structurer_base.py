@@ -38,12 +38,34 @@ from angr.analyses.decompiler.utils import (
 )
 from angr.errors import AngrDecompilationError
 from angr.knowledge_plugins.cfg import IndirectJump
+from angr.utils.ssa.tmp_uses_collector import TmpUsesCollector
 
 if TYPE_CHECKING:
     from angr.analyses.decompiler.region_overlay import RegionOverlay
     from angr.knowledge_plugins.functions import Function
 
 _l = logging.getLogger(__name__)
+
+
+def _tmp_crosses_split(statements, start_idx: int, split_idx: int) -> bool:
+    """
+    True when a temporary defined at or after ``start_idx`` and before ``split_idx`` is read after
+    ``split_idx``. Cutting a block there would separate that definition from its use, and AIL
+    temporaries do not cross block boundaries.
+    """
+    defined = set()
+    for stmt in statements[start_idx:split_idx]:
+        if isinstance(stmt, ailment.Stmt.Assignment) and isinstance(stmt.dst, ailment.Expr.Tmp):
+            defined.add(stmt.dst.tmp_idx)
+        elif isinstance(stmt, ailment.Stmt.CAS):
+            for old_val in (stmt.old_lo, stmt.old_hi):
+                if isinstance(old_val, ailment.Expr.Tmp):
+                    defined.add(old_val.tmp_idx)
+    if not defined:
+        return False
+    collector = TmpUsesCollector()
+    collector.walk(ailment.Block(0, 0, statements=list(statements[split_idx + 1 :])))
+    return any(tmp_idx in defined for tmp_idx, _ in collector.tmp_and_uselocs)
 
 
 class StructurerBase(Analysis):
@@ -247,14 +269,6 @@ class StructurerBase(Analysis):
                         # remove the last statement
                         block.statements = block.statements[:-1]
 
-        def _handle_Loop(node: LoopNode, parent=None, index=0, label=None):
-            # if a node inside this loop node has a goto that goes to the end of the outer switch-case, we will
-            # convert the goto into a break node, and then add a break node at the end of this switch-case.
-            # of course, this only works if all nodes either end with a return or a goto that goes to the end of the
-            # outer switch-case. we detect it first.
-            # TODO: Implement the above logic
-            return walker._handle_Loop(node, parent=parent, index=index, label=label)
-
         def _handle_SwitchCase(node: SwitchCaseNode, parent=None, index=0, label=None):
             # if a node inside this switch-case has a goto that goes to the end of the outer switch-case, we will
             # convert the goto into a break node, and then add a break node at the end of this switch-case.
@@ -265,7 +279,8 @@ class StructurerBase(Analysis):
 
         handlers = {
             ailment.Block: _rewrite_gotos,
-            LoopNode: _handle_Loop,
+            # A break inside a nested loop would leave the loop and resume in the same case.
+            LoopNode: lambda node, **kwargs: None,
             SwitchCaseNode: _handle_SwitchCase,
         }
 
@@ -479,6 +494,14 @@ class StructurerBase(Analysis):
                     and parent.nodes[index + 1].addr == stmt.target.value
                 ):
                     continue
+                if _tmp_crosses_split(node.statements, last_nonjump_stmt_idx, stmt_idx):
+                    # rewriting this jump into a break cuts the block open here, and the piece after the cut
+                    # becomes a block of its own. AIL temporaries are block-local, so a temporary defined
+                    # before the cut and read after it leaves that piece reading one it does not define, and
+                    # block simplification raises on the missing definition. A rep-prefixed string instruction
+                    # lifts to exactly that shape: its counter guard is an internal branch between statements
+                    # of the one instruction. Leave the jump alone; it stays a goto.
+                    continue
                 targets = extract_jump_targets(stmt)
                 if any(target in successor_addrs for target in targets):
                     # This node has an exit to the outside of the loop
@@ -513,8 +536,11 @@ class StructurerBase(Analysis):
                         new_nodes.append(break_node)
 
             if new_nodes:
-                if len(node.statements) - 1 > last_nonjump_stmt_idx:
-                    # insert the last node
+                if len(node.statements) - 1 >= last_nonjump_stmt_idx:
+                    # insert the last node. The slice below starts AT last_nonjump_stmt_idx, so the tail is
+                    # non-empty whenever that index is still within the block. A strict > skipped the tail
+                    # when exactly one statement followed the loop-exit jump, and the original block is
+                    # emptied below, so that statement was dropped without an error or a log message.
                     sub_block_statements = node.statements[last_nonjump_stmt_idx:]
                     new_sub_block = ailment.Block(
                         sub_block_statements[0].tags["ins_addr"],
@@ -530,8 +556,11 @@ class StructurerBase(Analysis):
                     new_nodes.append(new_sub_block)
 
                 # replace the original node with nodes in the new_nodes list
-                for new_node in reversed(new_nodes):
-                    insert_node(parent, "after", new_node, index)
+                # Container parents insert at a fixed index, so reverse insertion preserves order. An incomplete switch
+                # wraps its current child on each insertion instead, so its replacements must be inserted forward.
+                replacements = new_nodes if isinstance(parent, IncompleteSwitchCaseNode) else reversed(new_nodes)
+                for new_node in replacements:
+                    insert_node(parent, "after", new_node, index, label=label)
                 # remove the current node
                 node.statements = []
 
