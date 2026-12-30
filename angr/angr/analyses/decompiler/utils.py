@@ -6,7 +6,6 @@ import logging
 import pathlib
 from collections import deque
 from collections.abc import Callable, Iterable, Mapping
-from types import FunctionType
 from typing import TYPE_CHECKING, Any, cast
 
 import networkx
@@ -18,18 +17,15 @@ from angr.ailment.block import Block
 from angr.analyses.decompiler.counters.call_counter import AILBlockCallCounter
 from angr.analyses.decompiler.peephole_optimizations.base import (
     PeepholeOptimizationExprBase,
-    PeepholeOptimizationMultiStmtBase,
 )
 from angr.sim_type import SimStruct, SimType, SimTypeArray, SimUnion, TypeRef
-from angr.utils.ail import BlockDefs, GraphVVarDefs, is_phi_assignment
+from angr.utils.ail import is_phi_assignment
 
 from .seq_to_blocks import SequenceToBlocks
-from .sequence_walker import SequenceWalker
 from .structurer_nodes import (
     BaseNode,
     CascadingConditionNode,
     CodeNode,
-    ConditionalBreakNode,
     ConditionNode,
     IncompleteSwitchCaseNode,
     LoopNode,
@@ -75,7 +71,7 @@ def copy_expr_with_tags(expr: ailment.Expr.Expression, **tags) -> ailment.Expr.E
 
     AIL expressions are immutable, tags included: this is how an expression gets a tag.
     """
-    return expr.copy_with(tags={**expr.tags, **tags})
+    return expr.with_tags({**expr.tags, **tags})
 
 
 def replace_statement(block: ailment.Block, old_stmt: ailment.Stmt.Statement, new_stmt: ailment.Stmt.Statement) -> None:
@@ -778,17 +774,6 @@ def switch_jump_tables(jump_tables: Mapping[int, IndirectJump], nodes: Iterable)
     return {addr: jump_table for addr, jump_table in jump_tables.items() if addr not in replaced}
 
 
-def get_ast_subexprs(claripy_ast):
-    queue = [claripy_ast]
-    while queue:
-        ast = queue.pop(0)
-        if ast.op == "And":
-            queue += ast.args[1:]
-            yield ast.args[0]
-        else:
-            yield ast
-
-
 def insert_node(parent, insert_location: str, node, node_idx: int, label=None):
     if insert_location not in {"before", "after"}:
         raise ValueError('"insert_location" must be either "before" or "after"')
@@ -1026,15 +1011,6 @@ def last_node(node: BaseNode | Block) -> BaseNode | ailment.Block | None:
     return node
 
 
-def first_nonlabel_nonphi_node(seq: SequenceNode) -> BaseNode | ailment.Block | None:
-    for node in seq.nodes:
-        inner_node = node.node if isinstance(node, CodeNode) else node
-        if isinstance(inner_node, ailment.Block) and not has_nonlabel_nonphi_statements(inner_node):
-            continue
-        return node
-    return None
-
-
 def remove_labels(graph: networkx.DiGraph):
     new_graph = networkx.DiGraph()
     nodes_map = {}
@@ -1202,58 +1178,6 @@ def is_statement_terminating(stmt: ailment.statement.Statement, functions) -> bo
     return False
 
 
-class VVarCollector(AILBlockViewer):
-    """
-    Collect the virtual variables of blocks, statements and expressions.
-    """
-
-    def __init__(self):
-        super().__init__()
-        self.vvars: dict[int, ailment.Expr.VirtualVariable] = {}
-        self.occurrences: dict[int, int] = {}
-
-    def _handle_VirtualVariable(self, expr_idx, expr: ailment.Expr.VirtualVariable, stmt_idx, stmt, block):
-        self.vvars.setdefault(expr.varid, expr)
-        self.occurrences[expr.varid] = self.occurrences.get(expr.varid, 0) + 1
-
-
-class _NodeVVarWalker(SequenceWalker):
-    """
-    Feed every block, statement and expression under a structured node to a VVarCollector.
-    """
-
-    def __init__(self, collector: VVarCollector):
-        super().__init__(update_seqnode_in_place=False, force_forward_scan=True)
-        self._collector = collector
-
-    def _handle(self, node, **kwargs):
-        if isinstance(node, Block):
-            self._collector.walk(node)
-        elif isinstance(node, ailment.Expr.Expression):
-            self._collector.walk_expression(node)
-        elif isinstance(node, ailment.statement.Statement):
-            self._collector.walk_statement(node)
-        else:
-            super()._handle(node, **kwargs)
-
-    def _handle_CascadingCondition(self, node: CascadingConditionNode, **kwargs):
-        for cond, _ in node.condition_and_nodes:
-            self._handle(cond)
-        return super()._handle_CascadingCondition(node, **kwargs)
-
-    def _handle_ConditionalBreak(self, node: ConditionalBreakNode, **kwargs):
-        self._handle(node.condition)
-
-
-def collect_vvars(node: BaseNode | Block) -> VVarCollector:
-    """
-    Collect the virtual variables under a structured node.
-    """
-    collector = VVarCollector()
-    _NodeVVarWalker(collector).walk(node)
-    return collector
-
-
 _HOISTABLE_OPS = {
     BinaryOpKind.Add,
     BinaryOpKind.Sub,
@@ -1318,144 +1242,6 @@ def is_pure(expr: ailment.Expr.Expression, allow_loads: bool) -> bool:
     return not finder.impure
 
 
-class _PeepholeExprsWalker(ailment.AILBlockRewriter):
-    """
-    Walker to apply peephole optimizers (1)
-    """
-
-    def __init__(self, *args, expr_opts: list[PeepholeOptimizationExprBase], **kwargs):
-        self.expr_opts = expr_opts
-        self.any_update = False
-        # IDs of the statements this pass left untouched and whose expr optimizers all reported fixpoint_reached.
-        # Only valid until the next ``reset()``, and only for statements of the block just walked.
-        self.fixpoint_stmts: set[int] = set()
-        self._stmt_touched = False
-        self._stmt_fixpoint = True
-        self._block_defs: BlockDefs | None = None
-        # unique whole-graph vvar definitions, set by the caller when the block belongs to a graph
-        self.graph_defs: GraphVVarDefs | None = None
-        self.expr_opts_by_kind: dict[str, list[PeepholeOptimizationExprBase]] = {}
-
-        for expr_opt in expr_opts:
-            classes = expr_opt.expr_classes if isinstance(expr_opt.expr_classes, tuple) else (expr_opt.expr_classes,)
-            for cls in classes:
-                assert isinstance(cls, type)
-                tags = getattr(cls, "_kinds", None) or {getattr(cls, "_kind", cls.__name__)}
-                for tag in tags:
-                    self.expr_opts_by_kind.setdefault(tag, []).append(expr_opt)
-
-        # Optimizers of `BinaryOp` and `UnaryOp` expressions by operator. The None key holds the optimizers of the
-        # operators that no optimizer lists in `expr_ops`.
-        self.expr_opts_by_kind_and_op: dict[
-            ailment.ExpressionKind,
-            dict[ailment.BinaryOpKind | ailment.UnaryOpKind | None, list[PeepholeOptimizationExprBase]],
-        ] = {}
-        for kind, op_cls in (
-            (ailment.ExpressionKind.BinaryOp, ailment.BinaryOpKind),
-            (ailment.ExpressionKind.UnaryOp, ailment.UnaryOpKind),
-        ):
-            kind_opts = self.expr_opts_by_kind.get(kind, [])
-            ops: set[ailment.BinaryOpKind | ailment.UnaryOpKind | None] = {None}
-            for expr_opt in kind_opts:
-                if expr_opt.expr_ops is not None:
-                    ops.update(op for op in expr_opt.expr_ops if isinstance(op, op_cls))
-            self.expr_opts_by_kind_and_op[kind] = {
-                op: [expr_opt for expr_opt in kind_opts if expr_opt.expr_ops is None or op in expr_opt.expr_ops]
-                for op in ops
-            }
-
-        super().__init__(*args, **kwargs)
-
-    def reset(self) -> None:
-        self.any_update = False
-        self.fixpoint_stmts.clear()
-
-    def walk(self, block: Block) -> Block:
-        # statements are only replaced at block end, so the pre-walk defs stay valid for the whole walk
-        self._block_defs = BlockDefs(block.statements, all_defs=self.graph_defs)
-        try:
-            return super().walk(block)
-        finally:
-            self._block_defs = None
-
-    def _handle_stmt(self, stmt_idx: int, stmt: ailment.Stmt.Statement, block) -> ailment.Stmt.Statement:
-        if stmt.peephole_optimized is True:
-            # a previous peephole pass ran this statement (and its expressions) to fixpoint
-            return stmt
-        # MultiStatementExpression re-enters _handle_stmt() mid-statement; losing the enclosing False here would
-        # wrongly mark the enclosing statement as being at its fixpoint.
-        outer_fixpoint = self._stmt_fixpoint
-        self._stmt_touched = False
-        self._stmt_fixpoint = True
-        new_stmt = super()._handle_stmt(stmt_idx, stmt, block)
-        if not self._stmt_touched and new_stmt is stmt and self._stmt_fixpoint:
-            self.fixpoint_stmts.add(id(stmt))
-        self._stmt_fixpoint &= outer_fixpoint
-        return new_stmt
-
-    def _handle_expr(
-        self, expr_idx: int, expr: ailment.Expr.Expression, stmt_idx: int, stmt: ailment.Stmt.Statement | None, block
-    ) -> ailment.Expression:
-        # process the expr
-        expr = super()._handle_expr(expr_idx, expr, stmt_idx, stmt, block)
-        old_expr = expr
-
-        redo = True
-        while redo:
-            redo = False
-            kind = expr.kind
-            opts_by_op = self.expr_opts_by_kind_and_op.get(kind)
-            if opts_by_op is None:
-                expr_opts = self.expr_opts_by_kind.get(kind)
-            else:
-                expr_opts = opts_by_op.get(expr.op)  # type: ignore
-                if expr_opts is None:
-                    expr_opts = opts_by_op[None]
-            if not expr_opts:
-                break
-            for expr_opt in expr_opts:
-                # context-insensitive optimizers never touch the flag, so default it to True here.
-                expr_opt.fixpoint_reached = True
-                r = expr_opt.optimize(expr, stmt_idx=stmt_idx, block=block, block_defs=self._block_defs)
-                self._stmt_fixpoint &= expr_opt.fixpoint_reached
-                if r is not None and r is not expr:
-                    if r.bits > expr.bits:
-                        # Widening a result is unsafe (a few optimizers don't preserve bits);
-                        # log + skip until the optimizers are audited. Narrowing is allowed:
-                        # e.g. a test of a 32-bit status word becomes a 1-bit comparison.
-                        _l.warning(
-                            "Peephole %s widened bits %s -> %s on %s; skipping",
-                            type(expr_opt).__name__,
-                            expr.bits,
-                            r.bits,
-                            getattr(expr, "kind", type(expr).__name__),
-                        )
-                        continue
-                    expr = r
-                    redo = True
-                    break
-
-        if expr is not old_expr:
-            self.any_update = True
-            self._stmt_touched = True
-
-        return expr
-
-
-def peephole_optimize_exprs(block, expr_opts, walker=None, graph_defs: GraphVVarDefs | None = None):
-    # run expression optimizers
-    if walker is None:
-        walker = _PeepholeExprsWalker(expr_opts=expr_opts)
-    else:
-        walker.reset()
-    walker.graph_defs = graph_defs
-    try:
-        walker.walk(block)
-    finally:
-        walker.graph_defs = None
-    return walker.any_update
-
-
 class _PeepholeExprWalker(ailment.AILBlockRewriter):
     """
     Walker to apply peephole optimizers (2)
@@ -1517,126 +1303,6 @@ def copy_graph(graph: networkx.DiGraph[Block]) -> networkx.DiGraph[Block]:
         new_dst = block_mapping[dst]
         graph_copy.add_edge(new_src, new_dst, **data)
     return graph_copy
-
-
-def build_stmt_opts_by_kind(stmt_opts):
-    """Index statement-peephole optimizers by ``kind`` string."""
-    by_kind: dict[str, list] = {}
-    for opt in stmt_opts:
-        classes = opt.stmt_classes if isinstance(opt.stmt_classes, tuple) else (opt.stmt_classes,)
-        for cls in classes:
-            tags = getattr(cls, "_kinds", None) or {getattr(cls, "_kind", cls.__name__)}
-            for tag in tags:
-                by_kind.setdefault(tag, []).append(opt)
-    return by_kind
-
-
-def peephole_optimize_stmts(block, stmt_opts, *, stmt_opts_by_kind=None, fixpoint_exprs=None):
-    """
-    :param fixpoint_exprs:  IDs of the statements the preceding expression pass left untouched *and* whose
-                            expression optimizers all reported ``fixpoint_reached``.
-    """
-    any_update = False
-    statements = []
-    if stmt_opts_by_kind is None:
-        stmt_opts_by_kind = build_stmt_opts_by_kind(stmt_opts)
-
-    # run statement optimizers
-    # note that an optimizer may optionally edit or remove statements whose statement IDs are greater than stmt_idx
-    stmt_idx = 0
-    while stmt_idx < len(block.statements):
-        stmt = block.statements[stmt_idx]
-        old_stmt = stmt
-        if stmt.peephole_optimized is True:
-            # a previous peephole pass ran this statement to fixpoint
-            statements.append(stmt)
-            stmt_idx += 1
-            continue
-        stmt_fixpoint = True
-        redo = True
-        while redo:
-            redo = False
-            opts_for_kind = stmt_opts_by_kind.get(stmt.kind)
-            if not opts_for_kind:
-                break
-            for opt in opts_for_kind:
-                # context-insensitive optimizers never touch the flag, so default it to True here.
-                opt.fixpoint_reached = True
-                r = opt.optimize(stmt, stmt_idx=stmt_idx, block=block)
-                stmt_fixpoint &= opt.fixpoint_reached
-                if r is not None and r != stmt:
-                    stmt = r
-                    if r == ():
-                        # the statement is gone; no more redo
-                        redo = False
-                        break
-                    redo = True
-                    break
-
-        if stmt is not None and stmt != old_stmt:
-            if stmt != ():
-                statements.append(stmt)
-            any_update = True
-        else:
-            statements.append(old_stmt)
-            if stmt_fixpoint and fixpoint_exprs is not None and id(old_stmt) in fixpoint_exprs:
-                # nothing matched and nothing may start matching if the block changes: at the peephole
-                # fixpoint until this statement is rebuilt.
-                old_stmt.peephole_optimized = True
-        stmt_idx += 1
-
-    return statements, any_update
-
-
-def match_stmt_classes(all_stmts: list, idx: int, stmt_class_seq: Iterable[type]) -> bool:
-    for i, cls in enumerate(stmt_class_seq):
-        if idx + i >= len(all_stmts):
-            return False
-        if not isinstance(all_stmts[idx + i], cls):
-            return False
-    return True
-
-
-def peephole_optimize_multistmts(block, stmt_opts: list[PeepholeOptimizationMultiStmtBase]):
-    any_update = False
-    statements = block.statements[::]
-
-    # run multi-statement optimizers
-    stmt_idx = 0
-    while stmt_idx < len(statements):
-        redo = True
-        while redo and stmt_idx < len(statements):
-            redo = False
-            for opt in stmt_opts:
-                matched = False
-                stmt_seq_len = None
-                for stmt_class_seq_or_method in opt.stmt_classes:
-                    if isinstance(stmt_class_seq_or_method, FunctionType):
-                        r = stmt_class_seq_or_method(statements, stmt_idx)
-                        if r > 0:
-                            stmt_seq_len = r
-                            matched = True
-                            break
-                    elif match_stmt_classes(statements, stmt_idx, stmt_class_seq_or_method):
-                        stmt_seq_len = len(stmt_class_seq_or_method)
-                        matched = True
-                        break
-
-                if matched:
-                    assert stmt_seq_len is not None
-                    matched_stmts = statements[stmt_idx : stmt_idx + stmt_seq_len]
-                    r = opt.optimize(matched_stmts, stmt_idx=stmt_idx, block=block)
-                    if r is not None:
-                        # update statements
-                        statements = statements[:stmt_idx] + r + statements[stmt_idx + stmt_seq_len :]
-                        any_update = True
-                        redo = True
-                        break
-
-        # move on to the next statement
-        stmt_idx += 1
-
-    return statements, any_update
 
 
 def decompile_functions(
@@ -1757,27 +1423,6 @@ def call_exprs_in_graph(
     # the above has an interface which includes nullable addresses because block can be none
     # but we always specify block here so we can ignore the Nones
     return cast(list[tuple[tuple[Address, int], ailment.expression.Call]], counter.call_exprs)
-
-
-def find_block_by_addr(graph: networkx.DiGraph, addr, insn_addr=False) -> ailment.Block:
-    for block in graph.nodes():
-        if insn_addr:
-            for stmt in block.statements:
-                if "ins_addr" in stmt.tags and stmt.tags["ins_addr"] == addr:
-                    return block
-        else:
-            if block.addr == addr:
-                return block
-
-    raise ValueError("The block is not in the graph!")
-
-
-def find_block_by_addr_and_idx(graph: networkx.DiGraph, addr: int, idx: int | None) -> ailment.Block:
-    for block in graph.nodes():
-        if block.addr == addr and block.idx == idx:
-            return block
-
-    raise ValueError("The block is not in the graph!")
 
 
 def sequence_to_blocks(seq: BaseNode) -> list[ailment.Block]:
