@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import struct
 import sys
 import tempfile
 import unittest
@@ -10,12 +11,21 @@ import unittest
 import pefile
 
 import cle
+from cle.backends.pe.regions import PESection
 from cle.backends.pe.symbol import WinSymbol
 from cle.backends.pe.symbolserver import PDBInfo
 from cle.structs import MemRegionSort
 
 TEST_BASE = os.path.join(os.path.dirname(os.path.realpath(__file__)), os.path.join("..", "..", "binaries"))
 requires_pyxdia = unittest.skipIf(sys.platform == "emscripten", "pyxdia is unavailable in Pyodide")
+
+
+def section_name_of_symbol(obj, name):
+    symbol = obj.get_symbol(name)
+    assert symbol is not None
+    section = obj.find_section_containing(symbol.rebased_addr)
+    assert section is not None
+    return section.name
 
 
 # pylint: disable=no-self-use
@@ -115,6 +125,19 @@ class TestPEBackend(unittest.TestCase):
             ]
         )
         assert ld.main_object.provides is None
+
+    def test_pe_header_after_large_dos_stub(self):
+        exe = os.path.join(TEST_BASE, "tests", "x86_64", "windows", "pe_large_dos_stub.exe")
+        with open(exe, "rb") as stream:
+            dos_header = stream.read(0x40)
+            pe_offset = struct.unpack_from("<I", dos_header, 0x3C)[0]
+            assert pe_offset >= 0x1000
+            stream.seek(pe_offset)
+            assert stream.read(4) == b"PE\0\0"
+
+        ld = cle.Loader(exe, auto_load_libs=False)
+        assert isinstance(ld.main_object, cle.PE)
+        assert ld.main_object.arch.name == "AMD64"
 
     def test_tls(self):
         exe = os.path.join(TEST_BASE, "tests", "x86", "windows", "TLS.exe")
@@ -401,6 +424,65 @@ class TestPEBackend(unittest.TestCase):
         assert obj.find_section_containing(obj.entry) is None
         assert [section.name for section in obj.sections] == [".rdata", ".rsrc"]
         assert not any(section.is_executable for section in obj.sections)
+
+    def test_image_without_dep_that_enters_a_section_gains_no_header_region(self):
+        # cle reports the mapped image headers as a region for an image that enters inside them,
+        # which is the shape a packer with its loader stub in the header slack has. Three facts
+        # decline this one, in the order the code reads them and any one of them enough: it is a
+        # 64-bit image, where Windows enforces no-execute whatever the DEP bit says; its entry
+        # lands in .text; and its AddressOfEntryPoint 0x1000 is above the 0x200 of headers the
+        # loader maps.
+        exe = os.path.join(TEST_BASE, "tests", "x86_64", "test_rol.exe")
+        ld = cle.Loader(exe, auto_load_libs=False)
+        obj = ld.main_object
+        assert isinstance(obj, cle.PE)
+
+        assert not obj.supports_nx
+        entry_section = obj.find_section_containing(obj.entry)
+        assert entry_section is not None
+        assert entry_section.name == ".text"
+        assert [sec.name for sec in obj.sections] == [".text"]
+
+    def test_no_dep_image_without_entry_is_entered_through_its_exports(self):
+        # A 32-bit DLL with no entry point that does not opt into DEP, built from
+        # tests_src/noentry_exports. Its code is in .data, which it does not mark executable, and
+        # nothing is marked executable at all. Windows runs its exports anyway, and they are the
+        # only way into it, so they say where its code is.
+        dll = os.path.join(TEST_BASE, "tests", "i386", "windows", "noentry_code_in_data.dll")
+        ld = cle.Loader(dll, auto_load_libs=False)
+        obj = ld.main_object
+        assert isinstance(obj, cle.PE)
+
+        assert not obj.supports_nx
+        assert obj.entry == obj.mapped_base
+        assert section_name_of_symbol(obj, "checksum") == ".data"
+        sections = [section for section in obj.sections if isinstance(section, PESection)]
+        assert len(sections) == len(obj.sections)
+        assert not any(section.characteristics & 0x20000000 for section in sections)
+
+        assert [section.name for section in obj.sections if section.is_executable] == [
+            ".data",
+            ".rdata",
+            ".edata",
+            ".idata",
+            ".reloc",
+        ]
+
+    def test_no_dep_image_without_entry_that_marks_code_executable_is_believed(self):
+        # The same source linked with its code in an executable .text. It also exports the variable
+        # `rounds` from .data, and an export in a section not marked executable is ordinarily data,
+        # so the section table is believed.
+        dll = os.path.join(TEST_BASE, "tests", "i386", "windows", "noentry_code_in_text.dll")
+        ld = cle.Loader(dll, auto_load_libs=False)
+        obj = ld.main_object
+        assert isinstance(obj, cle.PE)
+
+        assert not obj.supports_nx
+        assert obj.entry == obj.mapped_base
+        assert section_name_of_symbol(obj, "checksum") == ".text"
+        assert section_name_of_symbol(obj, "rounds") == ".data"
+
+        assert [section.name for section in obj.sections if section.is_executable] == [".text"]
 
 
 # pylint: disable=no-self-use

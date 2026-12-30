@@ -5845,7 +5845,7 @@ class GoStructuredCodeGenerator(BaseStructuredCodeGenerator, Analysis, Serializa
         child = self._handle(expr.operand)
 
         from_fp = expr.from_type == Expr.ConvertType.TYPE_FP
-        if expr.to_type == Expr.ConvertType.TYPE_FP and expr.to_bits in (32, 64):
+        if expr.to_type == Expr.ConvertType.TYPE_FP and expr.to_bits in (32, 64, 80):
             # INT->FP or FP->FP
             dst_fp = GoSimTypeFloat(expr.to_bits).with_arch(self.project.arch)
             return GoTypeCast(None, dst_fp, child, tags=expr.tags, codegen=self)
@@ -8055,6 +8055,7 @@ class ITEHoisting:
         self._codegen = codegen
         self._cfunc = cfunc
         self._taken = {v.name for v in cfunc.unified_local_vars if v.name} | {n for n, _ in cfunc.extra_decls}
+        self._taken |= {arg.name for arg in cfunc.arg_list if arg.name}
         self._counter = 0
 
     def _fresh(self, ty) -> GoFakeVariable:
@@ -11189,6 +11190,21 @@ class MakeTypecastsImplicit(GoStructuredCodeWalker):
         return super().handle_GoReturn(obj)
 
     def handle_GoBinaryOp(self, obj: GoBinaryOp):
+        # An untyped Go constant takes its type from the other operand. Dropping a widening
+        # conversion here would do the arithmetic at the narrower width, before any result cast.
+        if obj.op in {"Add", "Sub"}:
+            operand, literal = (obj.rhs, obj.lhs) if isinstance(obj.lhs, GoConstant) else (obj.lhs, obj.rhs)
+            if (
+                isinstance(literal, GoConstant)
+                and isinstance(operand, GoTypeCast)
+                and qualifies_for_implicit_cast(operand.src_type, operand.dst_type)
+                and operand.src_type.size != operand.dst_type.size
+            ):
+                # Keep any conversion that establishes signedness before the extension as well.
+                while isinstance(operand.expr, GoTypeCast):
+                    operand = operand.expr
+                operand.expr = self.handle(operand.expr)
+                return obj
         obj = super().handle_GoBinaryOp(obj)
         if obj.lhs.type is None or obj.rhs.type is None:
             # an operand without a type (a call to a function without a result): nothing to make implicit
