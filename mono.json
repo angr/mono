@@ -3,9 +3,9 @@
   "components": {
     "angr": {
       "upstream": "https://github.com/angr/angr",
-      "commit": "a72ca8ad9f5c2dd9ced85ddf3219ac59328b6088",
-      "committed_at": "2026-12-29T10:24:04-07:00",
-      "subject": "Implement FromPyObject/IntoPyObject for InfoValue and fact Value (#8276)",
+      "commit": "d50fe2e75b10268342b2d665386645c50d1acbad",
+      "committed_at": "2026-12-30T09:18:07-07:00",
+      "subject": "uc_manager: preserve _uc_alloc_depth and allocation limits across copy() (#8280)",
       "excluded": [],
       "sibling_sources_repointed_at_workspace": [
         "archinfo",
@@ -123,7 +123,7 @@
       "sibling_sources_repointed_at_workspace": []
     }
   },
-  "imported_at": "2026-12-30T07:03:43+00:00",
+  "imported_at": "2026-12-30T16:22:34+00:00",
   "fixtures": {
     "binaries": {
       "upstream": "https://github.com/angr/binaries",
