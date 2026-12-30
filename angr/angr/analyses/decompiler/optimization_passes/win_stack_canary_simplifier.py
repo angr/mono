@@ -10,12 +10,46 @@ from angr import ailment
 from angr.analyses.decompiler.stack_item import StackItem, StackItemType
 from angr.calling_conventions import is_stack_probe
 from angr.rustylib.ailment import BinaryOpKind
+from angr.utils.bits import truncate_bits, u2s
 from angr.utils.funcid import is_function_security_check_cookie
-from angr.utils.ssa import stmt_is_simple_call
+from angr.utils.ssa import is_stack_slot_loaded, stmt_is_simple_call
 
 from .optimization_pass import OptimizationPass, OptimizationPassStage
 
 _l = logging.getLogger(name=__name__)
+
+
+class _StackReadFinder(ailment.AILBlockViewer):
+    """
+    Whether a statement may read the stack: it loads from an address that is not a constant, or it calls something.
+    """
+
+    def __init__(self):
+        super().__init__()
+        self.found = False
+
+    def _handle_Load(self, expr_idx, expr, stmt_idx, stmt, block):
+        if not isinstance(expr.addr, ailment.Expr.Const):
+            self.found = True
+        super()._handle_Load(expr_idx, expr, stmt_idx, stmt, block)
+
+    def _handle_Call(self, expr_idx, expr, stmt_idx, stmt, block):
+        self.found = True
+
+    def _handle_DirtyExpression(self, expr_idx, expr, stmt_idx, stmt, block):
+        self.found = True
+
+    def _handle_CAS(self, stmt_idx: int, stmt: ailment.Stmt.CAS, block: ailment.Block | None):
+        self.found = True
+
+    def _handle_FunctionLikeMacro(self, expr_idx, expr, stmt_idx, stmt, block):
+        self.found = True
+
+    @classmethod
+    def may_read(cls, stmt: ailment.Stmt.Statement) -> bool:
+        finder = cls()
+        finder.walk_statement(stmt)
+        return finder.found
 
 
 class WinStackCanarySimplifier(OptimizationPass):
@@ -145,9 +179,18 @@ class WinStackCanarySimplifier(OptimizationPass):
                 found_endpoints = True
 
         if found_endpoints:
-            # Remove the statement that loads the stack canary from fs
+            # Remove the statement that loads the stack canary from fs, and the stores into the canary's slot that the
+            # canary overwrites
+            slot = self._signed_offset(store_offset)
+            overwritten = (
+                []
+                if self._canary_slot_is_loaded(first_block, canary_init_stmt_ids[-1], slot, canary_init_stmt.size)
+                else self._find_stores_overwritten_by_canary(
+                    first_block, canary_init_stmt_ids[-1], slot, canary_init_stmt.size
+                )
+            )
             first_block_copy = first_block.copy()
-            for stmt_idx in sorted(canary_init_stmt_ids, reverse=True):
+            for stmt_idx in sorted({*canary_init_stmt_ids, *overwritten}, reverse=True):
                 first_block_copy.statements.pop(stmt_idx)
             self._update_block(first_block, first_block_copy)
 
@@ -157,7 +200,7 @@ class WinStackCanarySimplifier(OptimizationPass):
             )
 
     def _find_canary_init_stmt(self) -> tuple[ailment.Block, list[int]] | None:
-        first_block = self._get_block(self._func.addr)
+        first_block = self._get_block(self.entry_node_addr[0], idx=self.entry_node_addr[1])
         if first_block is None:
             return None
 
@@ -271,6 +314,55 @@ class WinStackCanarySimplifier(OptimizationPass):
                         return [load_stmt_idx, idx]
                     break
         return None
+
+    def _find_stores_overwritten_by_canary(
+        self, block: ailment.Block, canary_store_idx: int, canary_offset: int, canary_size: int
+    ) -> list[int]:
+        """
+        Find the stores into the canary's stack slot that the canary store overwrites before anything can read the
+        slot.
+
+        MSVC makes room for a small frame with `push ecx` and then stores the stack cookie into the pushed slot.
+        Nothing reads the pushed value, so once the canary is removed, the push would show as a local assigned from a
+        register the function never sets.
+        """
+        found = []
+        for idx in range(canary_store_idx - 1, -1, -1):
+            stmt = block.statements[idx]
+            if not isinstance(stmt, (ailment.Stmt.Label, ailment.Stmt.Assignment, ailment.Stmt.Store)):
+                break
+            if _StackReadFinder.may_read(stmt):
+                break
+            if (
+                isinstance(stmt, ailment.Stmt.Store)
+                and stmt.size == canary_size
+                and self._get_signed_bp_offset(stmt.addr, stmt.tags.get("ins_addr")) == canary_offset
+            ):
+                found.append(idx)
+        return found
+
+    def _canary_slot_is_loaded(self, block: ailment.Block, stmt_idx: int, canary_offset: int, canary_size: int) -> bool:
+        """
+        Whether anything left in the function can load the canary that statement `stmt_idx` of `block` stores, such as
+        a stack argument angr gives a callee at the canary's slot. On the machine that load reads the canary; once the
+        canary store is gone, it reads whatever was stored in the slot before, so those stores stay.
+        """
+        # by now the checks are gone from out_graph, so the cookie reloads they read count as unused
+        graph = self.out_graph if self.out_graph is not None else self._graph
+        return is_stack_slot_loaded(graph, block, stmt_idx, canary_offset, canary_size, self._get_signed_bp_offset)
+
+    def _signed_offset(self, offset: int) -> int:
+        bits = self.project.arch.bits
+        return offset - (1 << bits) if offset >= 1 << (bits - 1) else offset
+
+    def _get_signed_bp_offset(self, expr: ailment.Expr.Expression, ins_addr: int | None) -> int | None:
+        if isinstance(expr, ailment.Expr.StackBaseOffset):
+            offset = expr.offset
+        elif ins_addr is None:
+            return None
+        else:
+            offset = self._get_bp_offset(expr, ins_addr)
+        return None if offset is None else self._signed_offset(offset)
 
     def _is_ip_write(self, stmt) -> bool:
         """
@@ -427,17 +519,29 @@ class WinStackCanarySimplifier(OptimizationPass):
         return None
 
     def _get_bp_offset(self, expr: ailment.Expr.Expression, ins_addr: int) -> int | None:
+        """
+        Return the signed stack offset ``expr`` addresses, counted from the stack pointer at function entry.
+
+        The three accepted forms do not agree on sign by themselves: ``StackBaseOffset.offset`` is
+        already signed, ``StackPointerTracker.offset_before`` answers with the unsigned register
+        value (4294967292 for -4), and ``bp - Const`` has to wrap at the register width before it
+        means anything. They have to agree, because the caller compares them against each other and
+        stores the answer as a ``Clinic.stack_items`` key -- declared ``map<int32, StackItem>`` --
+        and feeds the same dict to ``VariableManager.get_stackvar_max_sizes`` beside real signed
+        stack-variable offsets. So every form is wrapped to the register width and read as signed
+        at the single exit below.
+        """
         if isinstance(expr, ailment.Expr.StackBaseOffset):
-            return expr.offset
-        if (
+            bp_off = expr.offset
+        elif (
             isinstance(expr, ailment.Expr.VirtualVariable)
             and expr.was_reg
             and expr.reg_offset == self.project.arch.bp_offset
         ):
             if self._stack_pointer_tracker is None:
                 return None
-            return self._stack_pointer_tracker.offset_before(ins_addr, self.project.arch.bp_offset)
-        if (
+            bp_off = self._stack_pointer_tracker.offset_before(ins_addr, self.project.arch.bp_offset)
+        elif (
             isinstance(expr, ailment.Expr.BinaryOp)
             and expr.op == BinaryOpKind.Sub
             and isinstance(expr.operands[0], ailment.Expr.VirtualVariable)
@@ -451,9 +555,11 @@ class WinStackCanarySimplifier(OptimizationPass):
             if base_bp_offset is None:
                 return None
             bp_off = base_bp_offset - expr.operands[1].value
-            mask = 0xFFFF_FFFF if self.project.arch.bits == 32 else 0xFFFF_FFFF_FFFF_FFFF
-            return bp_off & mask
-        return None
+        else:
+            return None
+        if bp_off is None:
+            return None
+        return u2s(truncate_bits(bp_off, self.project.arch.bits), self.project.arch.bits)
 
     @staticmethod
     def _find_return_addr_storing_stmt(block):
