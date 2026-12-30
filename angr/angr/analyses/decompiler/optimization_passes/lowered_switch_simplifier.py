@@ -153,11 +153,12 @@ class LoweredSwitchSimplifier(StructuringOptimizationPass):
     https://github.com/mahaloz/sailr-eval/issues/14#issue-2232616411
 
     Note, this optimization does not occur in MSVC, which uses a different optimization strategy for switch cases.
-    As a hack for now, we only run this deoptimization on Linux binaries.
+    angr cannot tell which compiler built a Windows binary, so on Windows this pass only runs on Go binaries: the Go
+    compiler lowers switch statements the same way on every operating system.
     """
 
-    # TODO: this needs to be updated to support Windows, but detect and disable on MSVC
-    PLATFORMS = ["linux"]
+    # TODO: also run on Windows binaries built by GCC or Clang, once angr can tell them apart from MSVC builds
+    PLATFORMS = ["linux", "windows"]
     PROBE_STRUCTURE_ONLY = False
     NAME = "Convert lowered switch-cases (if-else) to switch-cases"
     DESCRIPTION = (
@@ -224,6 +225,8 @@ class LoweredSwitchSimplifier(StructuringOptimizationPass):
 
     def _check(self):
         # TODO: More filtering
+        if self.project.simos.name == "Win32" and not self.project.is_go_binary:
+            return False, None
         return True, None
 
     def _analyze(self, cache=None):
@@ -289,6 +292,21 @@ class LoweredSwitchSimplifier(StructuringOptimizationPass):
                         default_reachable_from_case = True
                         break
                 if default_reachable_from_case:
+                    continue
+
+                # RULE 5: every edge out of the comparison tree goes to a case target or the default.
+                # _find_cascading_switch_variable_comparisons can stop short of a subtree, or skip a comparison of
+                # another variable, without recording where that edge leads. the rewrite below removes every
+                # comparison node, so the code behind such an edge would lose its last predecessor and be deleted.
+                # targets are compared by address, as in that function's case filter, so a copy of the default
+                # block with another idx still counts as the default.
+                tree_nodes = {case.original_node for case in cases} | set(redundant_nodes) | {original_head}
+                target_addrs = {case.target for case in cases}
+                if any(
+                    succ not in tree_nodes and succ.addr not in target_addrs
+                    for node in tree_nodes
+                    for succ in self._graph.successors(node)
+                ):
                     continue
 
                 # the head is the root of the cascade and keeps its in-edges: the first case node when the

@@ -14,6 +14,7 @@ from unittest import mock
 import archinfo
 
 import angr
+from angr.analyses.cfg.cfg_base import CFGBase
 from angr.analyses.cfg.cfg_fast import CFGFast, CFGJob
 from angr.analyses.cfg.cfg_fast_soot import PendingJobs
 from angr.analyses.cfg.indirect_jump_resolvers import ArmElfFastResolver, ConstantResolver, mips_elf_fast
@@ -1521,6 +1522,30 @@ class TestCfgfast(unittest.TestCase):
         assert 0x1001B5EC in proj.kb.functions
         assert proj.kb.functions[0x1001B5EC].name == "_security_check_cookie"
 
+    def test_dummy_plt_stub_body_pushes_a_relocation_ordinal(self):
+        # The two-instruction test in _remove_dummy_plt_stubs is written for the second half of a
+        # lazy-binding PLT entry, `push <ordinal>; jmp _resolve`. Counting the instructions alone also
+        # matches a real two-instruction function, so the ordinal push is checked separately.
+        pushes_an_ordinal = CFGBase._pushes_a_relocation_ordinal  # pylint:disable=protected-access
+        path = os.path.join(test_location, "i386", "all")
+        proj = angr.Project(path, auto_load_libs=False)
+        block = proj.factory.block
+
+        # True means the block is a dummy stub body, so the function is removed. In this binary
+        # _remove_dummy_plt_stubs asks about nine addresses, the resolver stubs of nine of its ten
+        # PLT entries, and all nine answer True: `push 0; jmp 0x80483c0`, `push 8; ...`, `push 0x10`
+        for addr in (0x80483D6, 0x80483E6, 0x80483F6):
+            assert pushes_an_ordinal(block(addr)), hex(addr)
+
+        # Three shapes the predicate must answer False for. The loop happens to ask about none of
+        # them in this binary, so these pin the predicate's contract rather than a removal.
+        # PLT0: two instructions ending in a jump, but it pushes memory, not an ordinal.
+        assert not pushes_an_ordinal(block(0x80483C0))
+        # A register push, not an immediate.
+        assert not pushes_an_ordinal(block(0x804856B, num_inst=2))
+        # __x86.get_pc_thunk.bx, `mov ebx, dword ptr [esp]; ret`: no push at all.
+        assert not pushes_an_ordinal(block(0x80484A0))
+
     def test_universal_binary_amd64(self):
         path = os.path.join(test_location, "multi_arch", "fauxware_macho_multiarch")
         proj = angr.Project(path, arch=archinfo.arch_from_id("amd64"))
@@ -1548,6 +1573,33 @@ class TestCfgfast(unittest.TestCase):
         assert "_main" in func_names
         assert "_accepted" in func_names
         assert "_authenticate" in func_names
+
+    def test_static_archive_member_symbols(self):
+        path = os.path.join(
+            bin_location,
+            "tests_src",
+            "i2c_master_read-nucleol152re",
+            "mbed",
+            "TARGET_NUCLEO_L152RE",
+            "TOOLCHAIN_GCC_ARM",
+            "libmbed.a",
+        )
+        # at the default 1 MiB granularity, the members' Thumb calls cannot reach the extern object
+        proj = angr.Project(path, auto_load_libs=False, load_options={"rebase_granularity": 0x1000})
+        assert len(proj.loader.main_object.child_objects) > 1
+
+        cfg = proj.analyses.CFGFast()
+        ticker_data = proj.loader.find_symbol("get_lp_ticker_data")
+        assert ticker_data is not None
+        assert ticker_data.owner is not proj.loader.main_object.child_objects[0]
+        assert ticker_data.rebased_addr in cfg.kb.functions
+        member_func_addrs = {
+            sym.rebased_addr
+            for member in proj.loader.main_object.child_objects
+            for sym in member.symbols
+            if sym.is_function and not sym.is_import
+        }
+        assert member_func_addrs - set(cfg.kb.functions) == set()
 
     def test_syscalls_resolved_with_constant_propagation(self):
         for arch in ["x86", "x86_64"]:
@@ -1649,6 +1701,31 @@ class TestCfgfast(unittest.TestCase):
             (0x4686A0, "_dl_runtime_resolve_xsavec"),
         ):
             assert addr in cfg.kb.functions, f"{name} at {addr:#x} was dropped"
+
+    def test_entry_function_ending_at_an_undecodable_byte_is_kept(self):
+        entry = 0x4686A0
+        proj = angr.Project(
+            os.path.join(test_location, "x86_64", "langdetect_gcc"),
+            auto_load_libs=False,
+            main_opts={"entry_point": entry},
+        )
+        assert proj.entry == entry
+
+        # VEX cannot lift this resolver, so its one-block graph ends at nodecode. Disable symbol seeding, then remove
+        # the symbol from the post-analysis exemption to exercise the loader entry as the authoritative source.
+        cfg = proj.analyses.CFGFast(
+            normalize=True,
+            regions=[(0x468000, 0x469000)],
+            symbols=False,
+            function_prologues=False,
+            eh_frame=False,
+        )
+
+        assert entry in cfg.kb.functions
+        assert len(cfg.kb.functions[entry].block_addrs_set) == 1
+        cfg._function_addresses_from_symbols.discard(entry)  # pylint:disable=protected-access
+        cfg.drop_bad_functions()
+        assert entry in cfg.kb.functions
 
     def _check_single_instruction_indirect_jump(self, data: bytes, arch: str | archinfo.Arch) -> None:
         # a lifter turns an instruction it cannot translate into a trap that leaves through a non-constant
