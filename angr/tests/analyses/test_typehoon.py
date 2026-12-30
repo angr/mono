@@ -33,8 +33,10 @@ from angr.analyses.typehoon.translator import TypeTranslator
 from angr.analyses.typehoon.typeconsts import (
     Array,
     BottomType,
+    Float,
     Float32,
     Float64,
+    Int,
     Int1,
     Int8,
     Int32,
@@ -288,6 +290,19 @@ class TestTypehoon(unittest.TestCase):
         )
 
         assert isinstance(typehoon.solution[v0], Int32)
+
+    def test_repeated_float_bounds(self):
+        from angr.analyses.typehoon.typeconsts import Float80, Float128, TopType
+
+        # A load and a store of the same element can both contribute the same floating-point bound.
+        func = TypeVariable(name="F")
+        for bits in (32, 64):
+            solver = SimpleSolver(bits, {func: set()}, {func: set()})
+            for fp in (Float32, Float64, Float80, Float128):
+                assert solver.join(fp(), fp()) == fp()
+                assert solver.meet(fp(), fp()) == fp()
+            assert isinstance(solver.join(Float32(), Float64()), BottomType)
+            assert isinstance(solver.meet(Float32(), Float64()), TopType)
 
     def test_equivalence_propagation_order(self):
         # Aliases are copied in one pass, including through a chain, without replacing existing solutions.
@@ -624,6 +639,30 @@ class TestTypehoon(unittest.TestCase):
         sol = typehoon.solution[buf]
         assert isinstance(sol, Array) and isinstance(sol.element, Int8) and sol.count == 68, sol
 
+    def test_slot_array_with_an_element_of_no_width_reaches_its_members(self):
+        # a 16-byte stack object seen as uint8[4] and as uint32[4] joins to an array whose element has no width. Its
+        # members still get a solution: a 4-byte register keeps the array, and a member with no variable of its own
+        # (the return value) gets no array
+        func, local, reg, ret = (TypeVariable(name=n) for n in ("F", "tv_local", "tv_reg", "tv_ret"))
+        constraints = {
+            Subtype(Array(UInt8(), 4), local),
+            Subtype(Array(UInt32(), 4), local),
+            Subtype(reg, local),
+            Subtype(ret, local),
+        }
+        solver = SimpleSolver(
+            64,
+            {func: constraints},
+            {func: {local, reg, ret}},
+            stackvar_max_sizes={local: 16},
+            variable_sizes={local: {16}, reg: {4}},
+        )
+
+        sol = solver.solution
+        assert isinstance(sol[local], Array) and sol[local].count == 4, sol.get(local)
+        assert sol[reg] == sol[local], sol.get(reg)
+        assert not isinstance(sol.get(ret), Array), sol.get(ret)
+
     def test_unrolled_byte_cursor_is_a_byte_pointer(self):
         # p[0..7] read directly, then p = p + 8 (an unrolled copy loop): consecutive same-sized fields stepped over by
         # the pointer are an array, not a struct of eight chars
@@ -786,6 +825,17 @@ class TestTypehoon(unittest.TestCase):
         assert sol.basetype.fields[0].basetype == sol.basetype
         assert isinstance(sol.basetype.fields[8], Pointer64)
         assert sol.basetype.fields[8].basetype == sol.basetype
+
+    def test_unsized_scalar_is_not_an_array_element(self):
+        func = TypeVariable(name="F")
+        solver = SimpleSolver(32, {func: set()}, {func: set()})
+
+        for fields in ({0: Int(), 4: Int32()}, {0: Int32(), 4: Int()}, {0: Float(), 4: Float32()}):
+            with self.subTest(fields=fields):
+                assert solver._uniform_element_type(fields, {4}) is None
+
+        elem = solver._uniform_element_type({0: IntVar(4), 4: IntVar(4)}, {4})
+        assert isinstance(elem, IntVar) and elem.size == 4
 
     def test_wrapped_negative_field_offset_does_not_become_a_giant_struct(self):
         # an offset that wrapped around into the unsigned range is a negative offset in disguise; taking it at face
