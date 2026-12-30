@@ -11,6 +11,7 @@ use pyo3::intern;
 use pyo3::types::{PyList, PyTuple};
 use rustc_hash::FxHashMap;
 
+use crate::ailment::Addr;
 use crate::ailment::ail_stmt::Statement;
 use crate::ailment::block::Block;
 use crate::claripy::prelude::*;
@@ -270,11 +271,10 @@ fn run<'py>(
     successors: Vec<Vec<usize>>,
     flags: Vec<(bool, bool)>,
     config: (
-        i64,
+        Addr,
         u32,
         i64,
         u32,
-        Option<i64>,
         Option<i64>,
         Option<i64>,
         bool,
@@ -299,11 +299,10 @@ fn run<'py>(
         byte_width: config.3,
         sp_offset: config.4,
         ip_offset: config.5,
-        lr_offset: config.6,
-        quad_fp: config.7,
-        multi_value_returns: config.8,
-        loader_min: config.9,
-        loader_max: config.10,
+        quad_fp: config.6,
+        multi_value_returns: config.7,
+        loader_min: config.8,
+        loader_max: config.9,
     };
     let bits = cfg.bits;
 
