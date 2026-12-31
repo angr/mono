@@ -14,6 +14,11 @@ let
   inherit (pkgs) lib;
   inherit (import ./subtree.nix lib) subtreeExcept;
   versionOf = import ./version.nix;
+  declaredDependencies = import ./declared-dependencies.nix lib;
+  markerEnvironment = declaredDependencies.environmentFor {
+    inherit (pkgs) stdenv;
+    inherit python;
+  };
   checkPins = (import ./check-pins.nix lib).source;
 
   # A source collection fixes each sibling already; relax only those pins.
@@ -456,19 +461,30 @@ self: super: {
 
     dependencies =
       assert checkPins "cle" sources.cle { pyelftools = self.monoPinned.pyelftools.version; };
-      [
-        self.archinfo
-        self.arpy
-        self.cart
-        self.minidump
-        self.pefile
-        self.monoPinned.pyelftools
-        self.pyvex
-        self.pyxbe
-        self.sortedcontainers
-        self.uefi-firmware
-      ]
-      ++ lib.optional withPyxdia self.pyxdia;
+      let
+        listed = [
+          self.archinfo
+          self.arpy
+          self.cart
+          self.minidump
+          self.pefile
+          self.monoPinned.pyelftools
+          self.pyvex
+          self.pyxbe
+          self.sortedcontainers
+          self.uefi-firmware
+        ]
+        ++ lib.optional withPyxdia self.pyxdia;
+      in
+      # A dependency cle adds later is taken from its pyproject.toml.
+      listed
+      ++ declaredDependencies.extra {
+        source = sources.cle;
+        packages = self;
+        inherit listed;
+        ignored = [ "pyxdia" ];
+        environment = markerEnvironment;
+      };
 
     doCheck = false;
     pythonImportsCheck = [ "cle" ];
@@ -633,33 +649,44 @@ self: super: {
 
     dependencies =
       assert checkPins "angr" sources.angr { z3-solver = z3-solver.version; };
-      [
-        self.angr-data
-        self.archinfo
-        self.cachetools
-        self.capstone
-        self.cffi
-        self.cle
-        self.cxxheaderparser
-        self.gitpython
-        self.lmdb
-        self.msgspec
-        self.mulpyplexer
-        self.networkx
-        self.platformdirs
-        self.protobuf
-        self.psutil
-        self.pycparser
-        self.pydemumble
-        self.pypcode
-        self.pyvex
-        self.rich
-        self.sortedcontainers
-        self.sympy
-        self.typing-extensions
-        self.z3-solver
-      ]
-      ++ lib.optional angrDeclaresClaripy self.claripy;
+      let
+        listed = [
+          self.angr-data
+          self.archinfo
+          self.cachetools
+          self.capstone
+          self.cffi
+          self.cle
+          self.cxxheaderparser
+          self.gitpython
+          self.lmdb
+          self.msgspec
+          self.mulpyplexer
+          self.networkx
+          self.platformdirs
+          self.protobuf
+          self.psutil
+          self.pycparser
+          self.pydemumble
+          self.pypcode
+          self.pyvex
+          self.rich
+          self.sortedcontainers
+          self.sympy
+          self.typing-extensions
+          self.z3-solver
+        ]
+        ++ lib.optional angrDeclaresClaripy self.claripy;
+      in
+      # A dependency angr adds later is taken from its pyproject.toml.
+      listed
+      ++ declaredDependencies.extra {
+        source = sources.angr;
+        packages = self;
+        inherit listed;
+        ignored = [ "claripy" ];
+        environment = markerEnvironment;
+      };
 
     # pyproject.toml's extras, in nixpkgs names. `llm` names pydantic-ai;
     # pydantic-ai-slim is the same package without its optional providers,

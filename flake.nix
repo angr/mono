@@ -319,6 +319,7 @@
           pinned-dependencies =
             assert import ./nix/checks/pins.nix { inherit lib; };
             assert import ./nix/checks/rust-toolchain.nix { inherit lib; };
+            assert import ./nix/checks/declared-dependencies.nix { inherit lib; };
             pkgs.runCommand "angr-pinned-dependencies" { } "touch $out";
           pyvex-build-metadata =
             pkgs.runCommand "pyvex-build-metadata"
