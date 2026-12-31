@@ -3,9 +3,9 @@
   "components": {
     "angr": {
       "upstream": "https://github.com/angr/angr",
-      "commit": "cb92a2af5cfbd5ca6eeb80aa3119ae1a70575278",
-      "committed_at": "2026-12-30T12:07:47-07:00",
-      "subject": "clarirs-z3: apply the solver timeout to min/max optimization (#8292)",
+      "commit": "040a80fe06e3d2d1eed7392fa2188f75516c4684",
+      "committed_at": "2026-12-30T17:02:42-07:00",
+      "subject": "java_jni: fix native string sizing and NUL termination in _store_string_in_native_memory (#8283)",
       "excluded": [],
       "sibling_sources_repointed_at_workspace": [
         "archinfo",
@@ -44,9 +44,9 @@
     },
     "angrop": {
       "upstream": "https://github.com/angr/angrop",
-      "commit": "79768326425633cb7f6e27dacc31f1cef774183e",
-      "committed_at": "2026-11-06T01:22:07-07:00",
-      "subject": "Merge pull request #157 from papadoxie/feat/ibt-endbr-support",
+      "commit": "32908f1f7b525cc04dffb4925789070291976250",
+      "committed_at": "2026-12-30T18:06:03-07:00",
+      "subject": "builder: convert AngrError and SimError into RopException when stepping gadgets (#161)",
       "excluded": [],
       "sibling_sources_repointed_at_workspace": []
     },
@@ -68,9 +68,9 @@
     },
     "cle": {
       "upstream": "https://github.com/angr/cle",
-      "commit": "a48d2b275c011b64a54149d7d4443cf3941fb806",
-      "committed_at": "2026-12-26T16:00:35-07:00",
-      "subject": "Dependencies: Accept arpy from 1.1.1 to 2.4.0. (#906)",
+      "commit": "79947f112f4fb9dd40f4c649677ced35aaafbb78",
+      "committed_at": "2026-12-30T18:06:20-07:00",
+      "subject": "externs: fix double-rebasing and map_size underflow on ExternObject.allocate overflow (#908)",
       "excluded": [],
       "sibling_sources_repointed_at_workspace": [
         "archinfo",
@@ -123,13 +123,13 @@
       "sibling_sources_repointed_at_workspace": []
     }
   },
-  "imported_at": "2026-12-30T22:41:21+00:00",
+  "imported_at": "2026-12-31T01:58:49+00:00",
   "fixtures": {
     "binaries": {
       "upstream": "https://github.com/angr/binaries",
-      "commit": "cf3a48d4250d52894d4487a53c63b573e6504915",
-      "committed_at": "2026-12-25T02:26:50Z",
-      "subject": "Update version to 10.0.11.dev0 [ci skip]",
+      "commit": "a0aced942e451ef426f74588630b43418d50b22d",
+      "committed_at": "2026-12-30T23:49:07Z",
+      "subject": "Add the uutils false binary of Ubuntu 26.04.",
       "excluded": [],
       "sibling_sources_repointed_at_workspace": []
     }
