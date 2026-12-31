@@ -10,6 +10,13 @@
       flake = false;
     };
 
+    # Official Rust toolchains, for an angr tree that declares a compiler newer
+    # than nixpkgs' (nix/rust-toolchain.nix). Only its files are used, so it is
+    # not taken as a flake and brings no second nixpkgs.
+    rust-overlay = {
+      url = "github:oxalica/rust-overlay/dc0ed2f6afc305ab037ef68366c83e51af2ad3bf";
+      flake = false;
+    };
   };
 
   outputs =
@@ -17,6 +24,7 @@
       self,
       nixpkgs,
       angr-data,
+      rust-overlay,
     }:
     let
       inherit (nixpkgs) lib;
@@ -33,6 +41,7 @@
           inherit (pkgs) lib;
           src = self;
           angrDataSrc = angr-data;
+          rustOverlay = rust-overlay;
         };
 
       overlay = final: prev: {
@@ -251,17 +260,28 @@
             packages = [
               (devEnvFor pkgs)
               pkgs.binutils
-              pkgs.cargo
-              pkgs.rustc
-              # CI runs cargo fmt and clippy over angr's extension; a dev
-              # shell that cannot is a dev shell that finds out on the PR.
-              pkgs.rustfmt
-              pkgs.clippy
               pkgs.cmake
               pkgs.ninja
               pkgs.git
               pkgs.jq
             ]
+            # The compiler the extension is built with. CI runs cargo fmt and
+            # clippy over angr's extension; a dev shell that cannot is a dev
+            # shell that finds out on the PR.
+            ++ (
+              let
+                toolchain = (pythonFor pkgs).pkgs.monoNative.rustylib.rustToolchain;
+              in
+              if toolchain != null then
+                [ toolchain ]
+              else
+                [
+                  pkgs.cargo
+                  pkgs.rustc
+                  pkgs.rustfmt
+                  pkgs.clippy
+                ]
+            )
             ++ lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.gcc ];
             shellHook = ''
               echo "angr/mono dev shell."
@@ -298,6 +318,7 @@
         {
           pinned-dependencies =
             assert import ./nix/checks/pins.nix { inherit lib; };
+            assert import ./nix/checks/rust-toolchain.nix { inherit lib; };
             pkgs.runCommand "angr-pinned-dependencies" { } "touch $out";
           pyvex-build-metadata =
             pkgs.runCommand "pyvex-build-metadata"

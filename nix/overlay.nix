@@ -5,6 +5,7 @@
   python,
   angrDataSrc ? null,
   withPyxdia ? true,
+  rustOverlay ? import ./pinned-rust-overlay.nix,
 }:
 let
   z3-solver = pkgs.callPackage ./z3-solver.nix {
@@ -17,6 +18,7 @@ let
       sources
       python
       z3-solver
+      rustOverlay
       ;
   };
   resources = import ./resources.nix {

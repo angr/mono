@@ -152,11 +152,12 @@ fail, which would be honest -- they report as skips.
 `ci/import.py` re-snapshots them all from upstream and records what it took
 in `mono.json`.
 
-One thing is pinned in `flake.lock` instead of vendored:
+Besides nixpkgs, two things are pinned in `flake.lock` instead of vendored:
 
 | | why |
 | --- | --- |
 | `angr/angr-data` | 200 MB of generated JSON. |
+| `oxalica/rust-overlay` | The official Rust toolchains. `nix/rust-toolchain.nix` takes the one angr's `rust-toolchain.toml` declares when nixpkgs' compiler does not serve. |
 
 `angr/vex` used to be pinned there too. It is tracked now, at
 `pyvex/vex`, because pyvex's `CMakeLists.txt` compiles it and a pin cannot

@@ -5,6 +5,7 @@
   angrDataSrc ? null,
   sources ? null,
   withPyxdia ? true,
+  rustOverlay ? import ./pinned-rust-overlay.nix,
 }:
 python-final: python-prev:
 let
@@ -12,7 +13,12 @@ let
   componentSources = if sources == null then import ./sources.nix { inherit pkgs src; } else sources;
 in
 (import ./overlay.nix {
-  inherit pkgs angrDataSrc withPyxdia;
+  inherit
+    pkgs
+    angrDataSrc
+    withPyxdia
+    rustOverlay
+    ;
   sources = componentSources;
   python = python-prev.python;
 })

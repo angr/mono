@@ -7,6 +7,7 @@
   python ? pkgs.python312,
   angrDataSrc ? sources.angr-data or null,
   withPyxdia ? true,
+  rustOverlay ? import ./pinned-rust-overlay.nix,
   packageOverrides ? (_: _: { }),
 }:
 let
@@ -17,6 +18,7 @@ let
       python
       angrDataSrc
       withPyxdia
+      rustOverlay
       ;
   };
   interpreter = python.override {

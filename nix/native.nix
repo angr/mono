@@ -18,6 +18,7 @@
   sources,
   python,
   z3-solver,
+  rustOverlay,
 }:
 
 let
@@ -399,8 +400,16 @@ rec {
   # cargoLock.lockFile keys the vendored dependencies to the selected Cargo.lock.
   # A separately maintained fixed-output hash could reuse another lockfile's
   # vendor output when the name and declared hash agree.
+  #
+  # rust-toolchain.nix picks the compiler from the tree's rust-toolchain.toml.
+  # The file is read during evaluation and is not in `src`, so a channel that
+  # nixpkgs' compiler serves leaves the derivation alone.
   rustylib =
     let
+      rust = (import ./rust-toolchain.nix lib).platformFor {
+        inherit pkgs rustOverlay;
+        source = angrSrc;
+      };
       src =
         assert checkPins "angr" angrSrc { z3-solver = z3-solver.version; };
         subtree angrSrc "angr-rustylib-src" [
@@ -413,7 +422,7 @@ rec {
           "native/clarirs-z3"
         ];
     in
-    pkgs.rustPlatform.buildRustPackage {
+    rust.rustPlatform.buildRustPackage {
       pname = "angr-rustylib";
       version = angrVersion;
 
@@ -461,6 +470,9 @@ rec {
       '';
 
       passthru.libraryFile = "rustylib.abi3.so";
+      # The toolchain that built it, with its clippy and rustfmt; null when it
+      # is nixpkgs' own.
+      passthru.rustToolchain = rust.toolchain;
     };
 
   # ------------------------------------------------------- pypcode_native.so --
