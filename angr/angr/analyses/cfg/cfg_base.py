@@ -1521,8 +1521,14 @@ class CFGBase(Analysis):
                     end_addr_to_nodes[key_to_find] = delay_slot_nodes
                 else:
                     del end_addr_to_nodes[key_to_find]
+                late_node = smallest_nodes.get(key_to_find)
                 # make sure the smallest node is stored in end_addresses
                 smallest_nodes[key_to_find] = smallest_node
+                if late_node is not None and late_node not in all_nodes and late_node.instruction_addrs:
+                    # We made another node with the same end address before we normalized all_nodes, and it can overlap the
+                    # smallest node. For example, we split the node at 0x4ede60 in mips64/libc.so.6 at 0x4ede68 before we
+                    # compare the nodes at 0x4ede5c and 0x4ede64, which also end at 0x4ede68.
+                    end_addr_to_nodes[key_to_find] += [late_node, smallest_node]
 
                 # corner case
                 # sometimes two overlapping blocks may not end at the instruction. this might happen when one of the
@@ -2394,6 +2400,8 @@ class CFGBase(Analysis):
     _RTDB_RELEASE_CHUNKS = 4
     # after how many functions read from the RuntimeDb a pass over the functions releases its mapped pages
     _RTDB_RELEASE_READS = 1024
+    # after how many starts a traversal of _make_functions_in_rust() reports its progress and may release the GIL
+    _TRAVERSAL_PROGRESS_STARTS = 800
 
     def _functions_builder(self, tmp_functions: FunctionManager) -> FunctionsBuilder | None:  # pylint:disable=unused-argument
         """
@@ -2411,15 +2419,17 @@ class CFGBase(Analysis):
         """
         progress_on = self._show_progressbar or self._progress_callback is not None
         low_priority = self._low_priority
+        progress_starts = self._TRAVERSAL_PROGRESS_STARTS
 
         def _progress(lo: float, hi: float, count: int):
             if not progress_on and not low_priority:
                 return None
 
             def _on_start(i: int) -> None:
-                # what the Python traversal loop does before each start
+                if i % progress_starts:
+                    return
                 if low_priority:
-                    self._release_gil(i, 800, 0.000001)
+                    self._release_gil(i, progress_starts, 0.000001)
                 if progress_on:
                     self._update_progress(lo + (hi - lo) * (i * 1.0 / count))
 
@@ -2488,7 +2498,7 @@ class CFGBase(Analysis):
         project = self.project
         records = []
         for addr, graph, syscall, simproc, plt, ret, info in funcs:
-            if fm.is_plt_cached(addr) if plt is None else plt:
+            if fm.is_plt_stub_addr(addr) if plt is None else plt:
                 plt_addrs.add(addr)
             normalized = (
                 prenormalize
@@ -2568,7 +2578,7 @@ class CFGBase(Analysis):
                 x87_funcs,
                 prenormalize,
                 fm.get_binary_name_cached,
-                fm.is_plt_cached,
+                fm.is_plt_stub_addr,
             )
         ) is not None:
             plain_funcs, funcs = chunk

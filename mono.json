@@ -3,9 +3,9 @@
   "components": {
     "angr": {
       "upstream": "https://github.com/angr/angr",
-      "commit": "040a80fe06e3d2d1eed7392fa2188f75516c4684",
-      "committed_at": "2026-12-30T17:02:42-07:00",
-      "subject": "java_jni: fix native string sizing and NUL termination in _store_string_in_native_memory (#8283)",
+      "commit": "43be2b3086f186c30b641c45591462cb7b24088f",
+      "committed_at": "2026-12-31T16:34:28-07:00",
+      "subject": "Remove unused fields in ailment.Manager (#8318)",
       "excluded": [],
       "sibling_sources_repointed_at_workspace": [
         "archinfo",
@@ -16,9 +16,9 @@
     },
     "angr-management": {
       "upstream": "https://github.com/angr/angr-management",
-      "commit": "3db0b85726bda3f7f11a34e178f7e0a58ce51a29",
-      "committed_at": "2026-12-25T02:26:46Z",
-      "subject": "Update version to 10.0.11.dev0 [ci skip]",
+      "commit": "159d95aedce791ceba08b42c88fb7d2d413ded64",
+      "committed_at": "2026-12-31T15:56:58-07:00",
+      "subject": "FeatureMap: Rebuild the feature maps in the background and read the fine levels of detail from the CFB. (#1774)",
       "excluded": [
         "angrmanagement/resources/flirt_signatures",
         "angrmanagement/resources/library_docs"
@@ -68,9 +68,9 @@
     },
     "cle": {
       "upstream": "https://github.com/angr/cle",
-      "commit": "79947f112f4fb9dd40f4c649677ced35aaafbb78",
-      "committed_at": "2026-12-30T18:06:20-07:00",
-      "subject": "externs: fix double-rebasing and map_size underflow on ExternObject.allocate overflow (#908)",
+      "commit": "530a07a4c5d9ca4531b123d326350adc4ab014ec",
+      "committed_at": "2026-12-31T02:10:32-07:00",
+      "subject": "MIPS HI16/LO16: pair relocations in O(1) and allow any relocation order (#901)",
       "excluded": [],
       "sibling_sources_repointed_at_workspace": [
         "archinfo",
@@ -103,9 +103,9 @@
     },
     "pyvex": {
       "upstream": "https://github.com/angr/pyvex",
-      "commit": "54adce69bddc795eb7b62c7060dd51bfbfc3bdb3",
-      "committed_at": "2026-12-25T02:26:55Z",
-      "subject": "Update version to 10.0.11.dev0 [ci skip]",
+      "commit": "bafe96da2592360611758c3fa812cfdccb745a0d",
+      "committed_at": "2026-12-31T14:48:11-07:00",
+      "subject": "fix(amd64): enable F16C hwcap so VCVTPH2PS/VCVTPS2PH lift (#639)",
       "excluded": [
         ".gitmodules"
       ],
@@ -123,13 +123,13 @@
       "sibling_sources_repointed_at_workspace": []
     }
   },
-  "imported_at": "2026-12-31T01:58:49+00:00",
+  "imported_at": "2027-01-01T01:59:15+00:00",
   "fixtures": {
     "binaries": {
       "upstream": "https://github.com/angr/binaries",
-      "commit": "a0aced942e451ef426f74588630b43418d50b22d",
-      "committed_at": "2026-12-30T23:49:07Z",
-      "subject": "Add the uutils false binary of Ubuntu 26.04.",
+      "commit": "cdb026079799acaade8186b594ca80d2010e074e",
+      "committed_at": "2026-12-31T14:18:08-07:00",
+      "subject": "Add three CFGFast crash fixtures (#213)",
       "excluded": [],
       "sibling_sources_repointed_at_workspace": []
     }
