@@ -8,7 +8,7 @@ import archinfo
 import networkx
 
 from angr.ailment import Address, Block, Expression, UnaryOpKind
-from angr.ailment.block_walker import AILBlockViewer
+from angr.ailment.block_walker import AILBlockViewer, _ExprHandled
 from angr.ailment.expression import (
     ITE,
     BinaryOp,
@@ -17,6 +17,7 @@ from angr.ailment.expression import (
     Convert,
     DirtyExpression,
     Extract,
+    FunctionLikeMacro,
     Insert,
     Load,
     MultiStatementExpression,
@@ -197,25 +198,27 @@ class AILBlacklistExprTypeWalker(AILBlockViewer):
 
         self._has_specified_vvar = False
 
-    def _handle_expr(
+    def _enter_expr(
         self, expr_idx: int, expr: Expression, stmt_idx: int, stmt: Statement | None, block: Block | None
     ) -> Any:
         if isinstance(expr, self.blacklist_expr_types):
             if self.skip_if_contains_vvar is None:
                 self.has_blacklisted_exprs = True
-                return None
-            # otherwise we do a more complicated check
+                return _ExprHandled(None)
+            # otherwise we do a more complicated check, which _leave_expr finishes
             self._has_specified_vvar = False  # we do not support nested blacklisted expr types
-            has_blacklisted_exprs = True
-            r = super()._handle_expr(expr_idx, expr, stmt_idx, stmt, block)
+        return expr
+
+    def _leave_expr(
+        self, expr_idx: int, expr: Expression, result: Any, stmt_idx: int, stmt: Statement | None, block: Block | None
+    ) -> Any:
+        if isinstance(expr, self.blacklist_expr_types):
             if self._has_specified_vvar is False:
                 # we have seen the vvar that we are looking for! ignore this match
-                self.has_blacklisted_exprs = has_blacklisted_exprs
+                self.has_blacklisted_exprs = True
                 return None
             self._has_specified_vvar = False
-            return r
-
-        return super()._handle_expr(expr_idx, expr, stmt_idx, stmt, block)
+        return result
 
     def _handle_VirtualVariable(
         self, expr_idx: int, expr: VirtualVariable, stmt_idx: int, stmt: Statement | None, block: Block | None
@@ -243,14 +246,14 @@ class AILWhitelistExprTypeWalker(AILBlockViewer):
     def reset(self) -> None:
         self.has_nonwhitelisted_exprs = False
 
-    def _handle_expr(
+    def _enter_expr(
         self, expr_idx: int, expr: Expression, stmt_idx: int, stmt: Statement | None, block: Block | None
     ) -> Any:
         if not isinstance(expr, self.whitelist_expr_types):
             self.has_nonwhitelisted_exprs = True
             # the result is already determined; no need to recurse into this subtree
-            return None
-        return super()._handle_expr(expr_idx, expr, stmt_idx, stmt, block)
+            return _ExprHandled(None)
+        return expr
 
 
 _CONST_VVAR_OPERATORS: tuple[type, ...] = (
@@ -572,6 +575,106 @@ def is_vvar_eliminatable(vvar: VirtualVariable, def_stmt: Statement | None) -> b
     return False
 
 
+class _StackSlotLoadFinder(AILBlockViewer):
+    """
+    Finds a load from the stack bytes [lo, hi). `get_offset(addr, ins_addr)` gives the stack offset an address names,
+    or None.
+    """
+
+    def __init__(self, get_offset: Callable[[Expression, int | None], int | None], lo: int, hi: int):
+        super().__init__()
+        self._get_offset = get_offset
+        self._lo = lo
+        self._hi = hi
+        self.found = False
+
+    def _handle_Load(self, expr_idx: int, expr: Load, stmt_idx: int, stmt: Statement | None, block: Block | None):
+        offset = self._get_offset(expr.addr, stmt.tags.get("ins_addr") if stmt is not None else None)
+        if offset is not None and offset < self._hi and self._lo < offset + expr.size:
+            self.found = True
+        return super()._handle_Load(expr_idx, expr, stmt_idx, stmt, block)
+
+
+def _stack_base_offset(addr: Expression, ins_addr: int | None) -> int | None:  # pylint:disable=unused-argument
+    if isinstance(addr, StackBaseOffset) and isinstance(addr.offset, int):
+        return addr.offset
+    return None
+
+
+def is_stack_slot_loaded(
+    graph: networkx.DiGraph,
+    block: Block,
+    stmt_idx: int,
+    offset: int,
+    size: int,
+    get_offset: Callable[[Expression, int | None], int | None] | None = None,
+) -> bool:
+    """
+    Whether anything can load what statement `stmt_idx` of `block` stores into the `size` bytes of stack at `offset`:
+    a load from those bytes on some path from the store that no other store to the whole slot crosses, whose value can
+    matter.
+
+    A load assigned to a virtual variable that nothing uses does not count, unless the assignment also calls something
+    or holds a dirty expression: a call's stack arguments are loads too, and they stay whether or not anything uses the
+    call's result.
+
+    :param graph:       The function's graph of blocks, in SSA form.
+    :param block:       The block of the store.
+    :param stmt_idx:    The index of the store in its block.
+    :param offset:      The stack offset of the slot.
+    :param size:        The size of the slot in bytes.
+    :param get_offset:  Gives the stack offset an address names, or None, from the address and the instruction address
+                        of its statement. By default, only a StackBaseOffset names one.
+    """
+    if block not in graph:
+        return True
+    get_offset = get_offset or _stack_base_offset
+    vvar_uses = get_vvar_uselocs(list(graph))
+    finder = _StackSlotLoadFinder(get_offset, offset, offset + size)
+
+    def _overwrites_slot(stmt: Statement) -> bool:
+        return (
+            isinstance(stmt, Store) and stmt.size >= size and get_offset(stmt.addr, stmt.tags.get("ins_addr")) == offset
+        )
+
+    def _reaches_load(blk: Block, first: int) -> bool | None:
+        # True: a load reads the slot. False: a store overwrites it first. None: neither, so the successors decide.
+        for idx in range(first, len(blk.statements)):
+            stmt = blk.statements[idx]
+            if (
+                isinstance(stmt, Assignment)
+                and isinstance(stmt.dst, VirtualVariable)
+                and stmt.dst.varid not in vvar_uses
+            ):
+                walker = AILBlacklistExprTypeWalker((Call, FunctionLikeMacro, DirtyExpression))
+                walker.walk_expression(stmt.src)
+                if not walker.has_blacklisted_exprs:
+                    continue
+            finder.walk_statement(stmt, block=blk, stmt_idx=idx)
+            if finder.found:
+                return True
+            if _overwrites_slot(stmt):
+                return False
+        return None
+
+    r = _reaches_load(block, stmt_idx + 1)
+    if r is not None:
+        return r
+    visited: set[Block] = set()
+    queue = list(graph.successors(block))
+    while queue:
+        succ = queue.pop()
+        if succ in visited:
+            continue
+        visited.add(succ)
+        r = _reaches_load(succ, 0)
+        if r is True:
+            return True
+        if r is None:
+            queue.extend(graph.successors(succ))
+    return False
+
+
 __all__ = (
     "CONST_VVAR_LOAD_DIRTY_WHITELIST",
     "CONST_VVAR_LOAD_WHITELIST",
@@ -595,6 +698,7 @@ __all__ = (
     "is_const_vvar_load_assignment",
     "is_const_vvar_load_dirty_assignment",
     "is_phi_assignment",
+    "is_stack_slot_loaded",
     "is_vvar_eliminatable",
     "phi_assignment_get_src",
 )

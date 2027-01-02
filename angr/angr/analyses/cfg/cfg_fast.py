@@ -16,6 +16,7 @@ import networkx
 import pyvex
 from archinfo import Endness
 from archinfo.arch_arm import ArchARM, get_real_address_if_arm, is_arm_arch
+from cle.address_translator import AT
 from pyvex.lifting.libvex import LibVEXLifter, _libvex_lock
 from pyvex.lifting.lift_function import lifters as pyvex_lifters
 from pyvex.lifting.lift_function import postprocessors as pyvex_postprocessors
@@ -144,6 +145,13 @@ AMD64_ALLOCA_PROBE_BLOCK_BYTES = [
         b"H\x83\xec\x10L\x89\x14$L\x89\\$\x08M3\xdbL\x8dT$\x18L+\xd0M\x0fB\xd3eL\x8b\x1c%\x10\x00\x00\x00M;\xd3s\x15",
         b"fA\x81\xe2\x00\xf0M\x8d\x9b\x00\xf0\xff\xffE\x84\x1bM;\xd3u\xf1",
         b"M\x8d\x9b\x00\xf0\xff\xffE\x84\x1bM;\xd3u\xf1",
+        b"L\x8b\x14$L\x8b\\$\x08H\x83\xc4\x10\xc3",
+    },
+    # the page loop continues while the target is below the guard
+    {
+        b"H\x83\xec\x10L\x89\x14$L\x89\\$\x08M3\xdbL\x8dT$\x18L+\xd0M\x0fB\xd3eL\x8b\x1c%\x10\x00\x00\x00M;\xd3s\x15",
+        b"fA\x81\xe2\x00\xf0M\x8d\x9b\x00\xf0\xff\xffE\x84\x1bM;\xd3r\xf1",
+        b"M\x8d\x9b\x00\xf0\xff\xffE\x84\x1bM;\xd3r\xf1",
         b"L\x8b\x14$L\x8b\\$\x08H\x83\xc4\x10\xc3",
     },
 ]
@@ -596,6 +604,8 @@ class CFGFast(ForwardAnalysis[CFGNode, CFGNode, CFGJob, int, CFGJob], CFGBase): 
         self._go_noreturn_funcs: dict[int, str] = {}
         self._go_resuming_funcs: dict[int, str] = {}
         self._go_stack_growth_funcs: dict[int, str] = {}
+        # entry of each Go function -> its runtime.deferreturn call site, from the pclntab
+        self._go_deferreturn_sites: dict[int, int] = {}
 
         # when True, jump/call targets loaded from registered read-only regions (e.g. PE IAT slots) are
         # constant-folded at lift time and consumed in _create_jobs without invoking indirect jump resolvers
@@ -1163,6 +1173,7 @@ class CFGFast(ForwardAnalysis[CFGNode, CFGNode, CFGJob, int, CFGJob], CFGBase): 
         ):
             seed_stage = None
             if self._base_state is None and self._methods_unchanged(
+                "_queue_empty_go_deferreturn_stage",
                 "_queue_empty_eh_parse_stage",
                 "_queue_empty_deferred_ijr_stage",
                 "_tidy_new_memory_data",
@@ -1698,6 +1709,7 @@ class CFGFast(ForwardAnalysis[CFGNode, CFGNode, CFGJob, int, CFGJob], CFGBase): 
                 len(self._go_resuming_funcs),
             )
         self._apply_go_noreturn_funcs(create=True)
+        self._go_deferreturn_sites = self._find_go_deferreturn_sites()
 
         # Initialize variables used during analysis
         self._predecessor_dependent_calls = {}
@@ -2005,16 +2017,23 @@ class CFGFast(ForwardAnalysis[CFGNode, CFGNode, CFGJob, int, CFGJob], CFGBase): 
         elif self.project.arch.name == "X86":
             func_block_count = self.kb.functions.get_func_block_count(func_addr)
 
-            # determine if the function is __alloca_probe
-            if func_block_count == 4:
+            # determine if the function is a known Windows stack probe. Match the complete basic-block byte set,
+            # rather than a symbol name, since these helpers are just as important in stripped binaries.
+            if func_block_count in {3, 4}:
                 func = self.kb.functions.get_by_addr(func_addr)  # must exist
                 block_bytes = {func.get_block(block_addr).bytes for block_addr in func.block_addrs_set}
-                if block_bytes == {
+                is_msvc_alloca_probe = block_bytes == {
                     b"-\x00\x10\x00\x00\x85\x00\xeb\xe9",
                     b";\xc8r\n",
                     b"Q\x8dL$\x04+\xc8\x1b\xc0\xf7\xd0#\xc8\x8b\xc4%\x00\xf0\xff\xff;\xc8r\n",
                     b"\x8b\xc1Y\x94\x8b\x00\x89\x04$\xc3",
-                }:
+                }
+                is_mingw_chkstk_ms = block_bytes == {
+                    b"QP=\x00\x10\x00\x00\x8dL$\x0cr\x15",
+                    b"\x81\xe9\x00\x10\x00\x00\x83\t\x00-\x00\x10\x00\x00=\x00\x10\x00\x00w\xeb",
+                    b")\xc1\x83\t\x00XY\xc3",
+                }
+                if is_msvc_alloca_probe or is_mingw_chkstk_ms:
                     func.info["is_alloca_probe"] = True
                     self.kb.functions.add_key_func_addr("alloca_probe", func_addr)
 
@@ -2432,6 +2451,9 @@ class CFGFast(ForwardAnalysis[CFGNode, CFGNode, CFGJob, int, CFGJob], CFGBase): 
                 self._insert_job(job)
                 return
 
+        if self._queue_empty_go_deferreturn_stage():
+            return
+
         if self._queue_empty_eh_parse_stage():
             return
 
@@ -2480,6 +2502,21 @@ class CFGFast(ForwardAnalysis[CFGNode, CFGNode, CFGJob, int, CFGJob], CFGBase): 
                 self._register_analysis_job(addr, job)
 
         self._queue_empty_deferred_ijr_stage()
+
+    def _queue_empty_go_deferreturn_stage(self) -> bool:
+        """
+        Attach the runtime.deferreturn call sites of Go functions that no branch has reached.
+
+        :return: True if a job was queued. False otherwise.
+        """
+        if not self._go_deferreturn_sites:
+            return False
+
+        jobs = self._create_go_deferreturn_jobs()
+        for job in jobs:
+            self._insert_job(job)
+            self._register_analysis_job(job.func_addr, job)
+        return bool(jobs)
 
     def _queue_empty_eh_parse_stage(self) -> bool:
         """
@@ -5424,10 +5461,11 @@ class CFGFast(ForwardAnalysis[CFGNode, CFGNode, CFGJob, int, CFGJob], CFGBase): 
                         nodes_to_remove.append(func_addr)
                         continue
 
-            if func_addr in self._function_addresses_from_symbols:
-                # the file's own symbol table names a function here, so this is not something the linear scan
-                # invented out of data. an instruction set the lifter does not implement looks exactly like data
-                # from here, and the tests below cannot tell the two apart.
+            if func_addr in self._function_addresses_from_symbols or (
+                self._start_at_entry and func_addr == self.project.entry
+            ):
+                # These starts come from the binary, not from scanning data. An instruction set the lifter does not
+                # implement looks exactly like data from here, and the tests below cannot tell the two apart.
                 continue
 
             if not (
@@ -7418,6 +7456,60 @@ class CFGFast(ForwardAnalysis[CFGNode, CFGNode, CFGJob, int, CFGJob], CFGBase): 
         # LanguageDetector is the authority, but it costs seconds on binaries with large symbol
         # tables, so only consult it once a cheap marker suggests Go.
         return has_go_hint(self.project) and "go" in self.project.languages()
+
+    def _find_go_deferreturn_sites(self) -> dict[int, int]:
+        """
+        Map the entry of every Go function that has a runtime.deferreturn call site, as its pclntab record gives it,
+        to that call site.
+        """
+        sites = {}
+        for obj in self.project.loader.all_objects:
+            tab = getattr(obj, "gopclntab", None)
+            if tab is None:
+                continue
+            for func in tab.functions:
+                if not 0 < func.deferreturn < func.size:
+                    continue
+                entry = AT.from_lva(func.addr, obj).to_mva()
+                site = entry + func.deferreturn
+                if self._inside_regions(entry) and self._inside_regions(site):
+                    sites[entry] = site
+        return sites
+
+    def _create_go_deferreturn_jobs(self) -> list[CFGJob]:
+        """
+        Attach every runtime.deferreturn call site that no branch has reached to its Go function.
+
+        When a deferred call recovers a panic, the Go runtime resumes the panicking frame at this call. If all of a
+        function's defers are open-coded, nothing in the function branches there, and the complete scan would make the
+        code a function of its own. Each such site gets an exception edge from the function's last call before it,
+        other than a stack-growth call; after a call in the body the stack pointer is the one the site runs with.
+        """
+        jobs = []
+        sites, self._go_deferreturn_sites = self._go_deferreturn_sites, {}
+        for entry, site in sites.items():
+            # a site that decoded code already covers is reached, possibly inside a block that starts at the nop
+            # before it
+            if self._seg_list.is_occupied(site) or not self.kb.functions.contains_addr(entry):
+                continue
+            func = self.kb.functions.get_by_addr(entry)
+            callsites = [
+                addr
+                for addr in func.get_call_sites()
+                if addr < site and func.get_call_target(addr) not in self._go_stack_growth_funcs
+            ]
+            if not callsites:
+                continue
+            src_addr = max(callsites)
+            src_node = self.model.get_any_node(src_addr)
+            if src_node is None or src_node.function_address != entry or not src_node.instruction_addrs:
+                continue
+            ins_addr = src_node.instruction_addrs[-1]
+            assert isinstance(ins_addr, int)
+            jobs += self._create_jobs(
+                site, "Ijk_Exception", entry, None, src_addr, src_node, ins_addr, DEFAULT_STATEMENT, None
+            )
+        return jobs
 
     def _apply_go_noreturn_funcs(self, create: bool = False) -> None:
         """

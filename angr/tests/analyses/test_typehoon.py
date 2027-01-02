@@ -33,8 +33,10 @@ from angr.analyses.typehoon.translator import TypeTranslator
 from angr.analyses.typehoon.typeconsts import (
     Array,
     BottomType,
+    Float,
     Float32,
     Float64,
+    Int,
     Int1,
     Int8,
     Int32,
@@ -70,6 +72,7 @@ from angr.analyses.typehoon.variance import Variance
 from angr.enums import Flavors
 from angr.knowledge_plugins.functions.function import PrototypeSource
 from angr.sim_type import (
+    SimCppClass,
     SimStruct,
     SimTypeArray,
     SimTypeBottom,
@@ -288,6 +291,19 @@ class TestTypehoon(unittest.TestCase):
         )
 
         assert isinstance(typehoon.solution[v0], Int32)
+
+    def test_repeated_float_bounds(self):
+        from angr.analyses.typehoon.typeconsts import Float80, Float128, TopType
+
+        # A load and a store of the same element can both contribute the same floating-point bound.
+        func = TypeVariable(name="F")
+        for bits in (32, 64):
+            solver = SimpleSolver(bits, {func: set()}, {func: set()})
+            for fp in (Float32, Float64, Float80, Float128):
+                assert solver.join(fp(), fp()) == fp()
+                assert solver.meet(fp(), fp()) == fp()
+            assert isinstance(solver.join(Float32(), Float64()), BottomType)
+            assert isinstance(solver.meet(Float32(), Float64()), TopType)
 
     def test_equivalence_propagation_order(self):
         # Aliases are copied in one pass, including through a chain, without replacing existing solutions.
@@ -624,6 +640,30 @@ class TestTypehoon(unittest.TestCase):
         sol = typehoon.solution[buf]
         assert isinstance(sol, Array) and isinstance(sol.element, Int8) and sol.count == 68, sol
 
+    def test_slot_array_with_an_element_of_no_width_reaches_its_members(self):
+        # a 16-byte stack object seen as uint8[4] and as uint32[4] joins to an array whose element has no width. Its
+        # members still get a solution: a 4-byte register keeps the array, and a member with no variable of its own
+        # (the return value) gets no array
+        func, local, reg, ret = (TypeVariable(name=n) for n in ("F", "tv_local", "tv_reg", "tv_ret"))
+        constraints = {
+            Subtype(Array(UInt8(), 4), local),
+            Subtype(Array(UInt32(), 4), local),
+            Subtype(reg, local),
+            Subtype(ret, local),
+        }
+        solver = SimpleSolver(
+            64,
+            {func: constraints},
+            {func: {local, reg, ret}},
+            stackvar_max_sizes={local: 16},
+            variable_sizes={local: {16}, reg: {4}},
+        )
+
+        sol = solver.solution
+        assert isinstance(sol[local], Array) and sol[local].count == 4, sol.get(local)
+        assert sol[reg] == sol[local], sol.get(reg)
+        assert not isinstance(sol.get(ret), Array), sol.get(ret)
+
     def test_unrolled_byte_cursor_is_a_byte_pointer(self):
         # p[0..7] read directly, then p = p + 8 (an unrolled copy loop): consecutive same-sized fields stepped over by
         # the pointer are an array, not a struct of eight chars
@@ -786,6 +826,17 @@ class TestTypehoon(unittest.TestCase):
         assert sol.basetype.fields[0].basetype == sol.basetype
         assert isinstance(sol.basetype.fields[8], Pointer64)
         assert sol.basetype.fields[8].basetype == sol.basetype
+
+    def test_unsized_scalar_is_not_an_array_element(self):
+        func = TypeVariable(name="F")
+        solver = SimpleSolver(32, {func: set()}, {func: set()})
+
+        for fields in ({0: Int(), 4: Int32()}, {0: Int32(), 4: Int()}, {0: Float(), 4: Float32()}):
+            with self.subTest(fields=fields):
+                assert solver._uniform_element_type(fields, {4}) is None
+
+        elem = solver._uniform_element_type({0: IntVar(4), 4: IntVar(4)}, {4})
+        assert isinstance(elem, IntVar) and elem.size == 4
 
     def test_wrapped_negative_field_offset_does_not_become_a_giant_struct(self):
         # an offset that wrapped around into the unsigned range is a negative offset in disguise; taking it at face
@@ -1239,6 +1290,37 @@ class TestSimpleSolverPointerPropagation(unittest.TestCase):
 
 
 class TestTypeTranslator(unittest.TestCase):
+    def test_recovered_member_offsets(self):
+        tx = TypeTranslator(archinfo.ArchAMD64())
+        struct, _ = tx.tc2simtype(Struct(fields={0: Int32(), 5: Int32(), 12: Int8()}))
+        assert isinstance(struct, SimStruct)
+        assert struct.offsets == {"field_0": 0, "padding_4": 4, "field_5": 5, "padding_9": 9, "field_c": 12}
+        assert struct.size == 13 * 8
+
+        aligned, _ = tx.tc2simtype(Struct(fields={0: Int32(), 4: Int8()}))
+        assert isinstance(aligned, SimStruct)
+        assert aligned.alignment == 4
+        assert aligned.size == 8 * 8
+
+    def test_equal_size_arrays_need_different_packing(self):
+        tx = TypeTranslator(archinfo.ArchAMD64())
+        chars, _ = tx.tc2simtype(Struct(fields={1: Array(Int8(), count=4)}))
+        shorts, _ = tx.tc2simtype(Struct(fields={1: Array(UInt16(), count=2)}))
+        assert isinstance(chars, SimStruct) and isinstance(shorts, SimStruct)
+        assert not chars.packed
+        assert shorts.packed
+        assert shorts.offsets["field_1"] == 1
+
+    def test_recovered_offset_of_opaque_member(self):
+        arch = archinfo.ArchAMD64()
+        tx = TypeTranslator(arch)
+        opaque = SimCppClass(name="Opaque", size=32).with_arch(arch)
+        struct, _ = tx.tc2simtype(Struct(fields={1: tx.simtype2tc(opaque), 5: Int8()}))
+        assert isinstance(struct, SimStruct)
+        assert struct.fields["field_1"] is opaque
+        assert struct.offsets["field_1"] == 1
+        assert struct.offsets["field_5"] == 5
+
     def test_tc2simtype(self):
         tx = TypeTranslator(archinfo.arch_from_id("x86"))
         tc = Float32()
