@@ -3,9 +3,9 @@
   "components": {
     "angr": {
       "upstream": "https://github.com/angr/angr",
-      "commit": "43be2b3086f186c30b641c45591462cb7b24088f",
-      "committed_at": "2026-12-31T16:34:28-07:00",
-      "subject": "Remove unused fields in ailment.Manager (#8318)",
+      "commit": "ba7ac1fba4c20492cf829f258b54e8b0f4f3fe12",
+      "committed_at": "2027-01-01T17:05:28-07:00",
+      "subject": "Rust: Include the variable name in c_repr() of enum and bottom types. (#8320)",
       "excluded": [],
       "sibling_sources_repointed_at_workspace": [
         "archinfo",
@@ -16,9 +16,9 @@
     },
     "angr-management": {
       "upstream": "https://github.com/angr/angr-management",
-      "commit": "159d95aedce791ceba08b42c88fb7d2d413ded64",
-      "committed_at": "2026-12-31T15:56:58-07:00",
-      "subject": "FeatureMap: Rebuild the feature maps in the background and read the fine levels of detail from the CFB. (#1774)",
+      "commit": "60c40a14097c5bf0292dc9ca93f26f5ff13e9ced",
+      "committed_at": "2026-12-31T22:49:19-07:00",
+      "subject": "PrototypeFindingJob: Select PLT stubs and SimProcedures from the cached function flags. (#1778)",
       "excluded": [
         "angrmanagement/resources/flirt_signatures",
         "angrmanagement/resources/library_docs"
@@ -123,7 +123,7 @@
       "sibling_sources_repointed_at_workspace": []
     }
   },
-  "imported_at": "2027-01-01T01:59:15+00:00",
+  "imported_at": "2027-01-02T01:58:49+00:00",
   "fixtures": {
     "binaries": {
       "upstream": "https://github.com/angr/binaries",
