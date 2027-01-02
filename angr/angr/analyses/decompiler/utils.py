@@ -531,13 +531,19 @@ def switch_extract_bitwiseand_jumptable_info(last_stmt: ailment.Stmt.Jump) -> tu
             target = target.operand
             continue
         if isinstance(target, ailment.Expr.BinaryOp) and target.op == BinaryOpKind.Add:
-            if isinstance(target.operands[0], ailment.Expr.Const) and isinstance(target.operands[1], ailment.Expr.Load):
-                jump_addr_offset = target.operands[0].value
-                jumptable_load_addr = target.operands[1].addr
-                break
-            if isinstance(target.operands[1], ailment.Expr.Const) and isinstance(target.operands[0], ailment.Expr.Load):
-                jump_addr_offset = target.operands[1].value
-                jumptable_load_addr = target.operands[0].addr
+            offset, entry = target.operands
+            if not isinstance(offset, ailment.Expr.Const):
+                offset, entry = entry, offset
+            # A relative table may extend the loaded displacement before adding the base.
+            if (
+                isinstance(entry, ailment.Expr.Convert)
+                and entry.from_type == entry.to_type == ailment.Expr.Convert.TYPE_INT
+                and (entry.from_bits, entry.to_bits) in {(32, 64), (16, 32)}
+            ):
+                entry = entry.operand
+            if isinstance(offset, ailment.Expr.Const) and isinstance(entry, ailment.Expr.Load):
+                jump_addr_offset = offset.value
+                jumptable_load_addr = entry.addr
                 break
             return None
         if isinstance(target, ailment.Expr.Const):
@@ -822,11 +828,6 @@ def insert_node(parent, insert_location: str, node, node_idx: int, label=None):
         else:  # if insert_location == "after":
             seq = SequenceNode(parent.addr, nodes=[parent.node, node])
         parent.node = seq
-    elif isinstance(parent, MultiNode):
-        if insert_location == "before":
-            parent.nodes.insert(node_idx, node)
-        else:
-            parent.nodes.insert(node_idx + 1, node)
     elif isinstance(parent, ConditionNode):
         if node_idx == 0:
             # true node
@@ -851,8 +852,8 @@ def insert_node(parent, insert_location: str, node, node_idx: int, label=None):
             parent.condition_and_nodes[node_idx] = (cond, child_node)
         insert_node(child_node, insert_location, node, 0)
     elif isinstance(parent, SwitchCaseNode):
-        # note that this case will be hit only when the parent node is not a container, such as SequenceNode or
-        # MultiNode. we always need to create a new SequenceNode and replace the original node in place.
+        # note that this case will be hit only when the parent node is not a container such as a SequenceNode. we
+        # always need to create a new SequenceNode and replace the original node in place.
 
         if label == "switch_expr":
             raise TypeError("You cannot insert a node after an expression.")
@@ -1243,15 +1244,16 @@ class ImpurityFinder(AILBlockViewer):
     def _handle_MultiStatementExpression(self, expr_idx, expr, stmt_idx, stmt, block):
         self.impure = True
 
-    def _handle_BinaryOp(self, expr_idx, expr: ailment.Expr.BinaryOp, stmt_idx, stmt, block):
+    def _enter_expr(self, expr_idx, expr, stmt_idx, stmt, block):
         if (
-            not self.allow_loads
+            isinstance(expr, ailment.Expr.BinaryOp)
+            and not self.allow_loads
             and expr.op not in _HOISTABLE_OPS
             and expr.op not in ailment.Expr.BinaryOp.COMPARISON_NEGATION
         ):
             # divisions may trap
             self.impure = True
-        return super()._handle_BinaryOp(expr_idx, expr, stmt_idx, stmt, block)
+        return expr
 
 
 def is_pure(expr: ailment.Expr.Expression, allow_loads: bool) -> bool:
@@ -1274,12 +1276,11 @@ class _PeepholeExprWalker(ailment.AILBlockRewriter):
 
         super().__init__(*args, **kwargs)
 
-    def _handle_expr(
+    def _enter_expr(
         self, expr_idx: int, expr: ailment.Expr.Expression, stmt_idx: int, stmt: ailment.Stmt.Statement | None, block
     ) -> ailment.Expression:
-        expr = peephole_optimize_expr_shallow(expr, self.expr_opts)
-        # continue to process the expr
-        return super()._handle_expr(expr_idx, expr, stmt_idx, stmt, block)
+        # optimize the expr, then continue to process it
+        return peephole_optimize_expr_shallow(expr, self.expr_opts)
 
 
 def peephole_optimize_expr_shallow(
